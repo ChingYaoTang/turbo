@@ -14,6 +14,7 @@
 
 enum class Arch {
   CPU,
+  CPU2,
   GPU,
   BAREBONES,
   HYBRID
@@ -179,7 +180,7 @@ struct Configuration {
     for(int i = 0; i < verbose_solving; ++i) {
       printf("-v ");
     }
-    if(arch != Arch::CPU) {
+    if(arch != Arch::CPU && arch != Arch::CPU2) {
       printf("-arch %s -or %" PRIu64 " -sub %d -subfactor %" PRIu64 " -stack %" PRIu64 " ", name_of_arch(arch), or_nodes, subproblems_power, subproblems_factor, stack_kb);
       if(only_global_memory) { printf("-globalmem "); }
     }
@@ -222,6 +223,8 @@ struct Configuration {
     switch(arch) {
       case Arch::CPU:
         return "cpu";
+      case Arch::CPU2:
+        return "cpu2";
       case Arch::GPU:
         return "gpu";
       case Arch::BAREBONES:
@@ -252,7 +255,7 @@ struct Configuration {
     printf("%%%%%%mzn-stat: free_search=\"%s\"\n", free_search ? "yes" : "no");
     printf("%%%%%%mzn-stat: or_nodes=%" PRIu64 "\n", or_nodes);
     printf("%%%%%%mzn-stat: timeout_ms=%" PRIu64 "\n", timeout_ms);
-    if(arch != Arch::CPU) {
+    if(arch != Arch::CPU && arch != Arch::CPU2) {
       printf("%%%%%%mzn-stat: threads_per_block=%d\n", CUDA_THREADS_PER_BLOCK);
       printf("%%%%%%mzn-stat: stack_size=%" PRIu64 "\n", stack_kb * 1000);
       #ifdef CUDA_VERSION

@@ -31,6 +31,9 @@ int main(int argc, char** argv) {
     if(config.arch == Arch::CPU) {
       cpu_solve(config);
     }
+    else if(config.arch == Arch::CPU2) {
+      cpu_solve2(config);
+    }
 #ifndef DISABLE_FULL_GPU_SOLVING
     else if(config.arch == Arch::GPU) {
       gpu_dive_and_solve(config);
