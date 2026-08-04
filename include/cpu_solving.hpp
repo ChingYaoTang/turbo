@@ -49,7 +49,7 @@ void cpu_solve(const Configuration<battery::standard_allocator>& config) {
 
 #ifndef TURBO_IPC_ABSTRACT_DOMAIN
 void cpu_solve2(const Configuration<battery::standard_allocator>& config) {
-  std::cout << "Solver: cpu_solve2 \n" << std::endl;
+  std::cout << "% Solver: cpu_solve2 \n" << std::endl;
   auto start = std::chrono::steady_clock::now();
 
   CP<Itv> cp(config);
@@ -76,22 +76,19 @@ void cpu_solve2(const Configuration<battery::standard_allocator>& config) {
   // Initialize the worklist fixpoint engine.
   WorklistFixpointCPU wl_engine(num_C, num_V, forward_dep_vars);
 
-  // `shadow` mirrors the store after each fixpoint; used to detect which
-  // variables the search step (branch/backtrack/BAB bound) changed.
-  battery::vector<Itv> shadow(num_V);
-  for(int i = 0; i < num_V; ++i) { 
-    shadow[i] = (*cp.iprop)[i]; 
-  }
-  wl_engine.activate_all();   // root: activates all constraints once
+  // changed_vars collects the vids the search step (branch/backtrack/BAB bound)changes; 
+  battery::vector<int, decltype(cp)::store_allocator_type> changed_vars(cp.store->get_allocator());
+  cp.store->set_changed_vars(&changed_vars);
+  wl_engine.activate_all();   // Initialize: activates all constraints once
 
   // Run one constraint: deduce_mask propagates and returns which operands changed
   // (0b100=x, 0b010=y, 0b001=z).
   auto run = [&](int c) {
     auto bc = cp.iprop->load_deduce(c);
     int mask = cp.iprop->deduce_mask(bc);
-    if(mask & 0b100) { int v = bc.x.vid(); shadow[v] = (*cp.iprop)[v]; wl_engine.activate(v); }
-    if(mask & 0b010) { int v = bc.y.vid(); shadow[v] = (*cp.iprop)[v]; wl_engine.activate(v); }
-    if(mask & 0b001) { int v = bc.z.vid(); shadow[v] = (*cp.iprop)[v]; wl_engine.activate(v); }
+    if(mask & 0b100) { wl_engine.activate(bc.x.vid()); }
+    if(mask & 0b010) { wl_engine.activate(bc.y.vid()); }
+    if(mask & 0b001) { wl_engine.activate(bc.z.vid()); }
   };
 
   local::B has_changed = true;
@@ -118,15 +115,13 @@ void cpu_solve2(const Configuration<battery::standard_allocator>& config) {
     // 2. search: branch or backtrack
     has_changed |= cp.search_tree->deduce();
     // re-seed: activate dependents of every variable the search step changed.
-    for(int i = 0; i < num_V; ++i) {
-      if((*cp.iprop)[i] != shadow[i]) { 
-        shadow[i] = (*cp.iprop)[i];
-        wl_engine.activate(i);
-      }
-    }
+    // changed_vars was filled by bab->deduce and search_tree->deduce, via VStore's deduce(tell)/restore. 
+    for(int i = 0; i < changed_vars.size(); ++i) { wl_engine.activate(changed_vars[i]); }
+    changed_vars.clear();
     cp.stats.stop_timer(Timer::SEARCH, start2);
     if(must_prune) { break; }
   }
+  cp.store->set_changed_vars(nullptr);   // detach before changed_vars goes out of scope
   cp.print_final_solution();
   cp.print_mzn_statistics();
 }

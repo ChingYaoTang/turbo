@@ -185,7 +185,7 @@ struct Configuration {
       if(only_global_memory) { printf("-globalmem "); }
     }
     else {
-      printf("-arch cpu -p %" PRIu64 " ", or_nodes);
+      printf("-arch %s -p %" PRIu64 " ", name_of_arch(arch), or_nodes);
     }
     if(disable_simplify) { printf("-disable_simplify "); }
     if(force_ternarize) { printf("-force_ternarize "); }
