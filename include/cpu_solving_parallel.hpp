@@ -72,10 +72,15 @@ struct SharedProblem {
       if(vy != vx) { f(vy); }
       if(vz != vx && vz != vy) { f(vz); }
     };
+    // step 1: count the number of constraints depending on each variable x.
     for(int c = 0; c < num_constraints; ++c) {
       for_each_dep(c, [&](int v){ ++csr_offset[v + 1]; });
     }
-    for(int v = 0; v < num_vars; ++v) { csr_offset[v + 1] += csr_offset[v]; }
+    // step 2: prefix sum -> CSR row offsets.
+    for(int v = 0; v < num_vars; ++v) { 
+      csr_offset[v + 1] += csr_offset[v]; 
+    }
+    // step3: setup csr[i], scatter constraint ids into csr vector.
     csr.resize(csr_offset[num_vars]);
     battery::vector<int> cursor(csr_offset);
     for(int c = 0; c < num_constraints; ++c) {
@@ -113,17 +118,31 @@ public:
   {}
 
   void push(int c) {
-    if(!in_queue[c]) { in_queue[c] = 1; queue[tail] = c; tail = (tail + 1) % cap; ++count; }
+    if(!in_queue[c]) { 
+      in_queue[c] = 1; 
+      queue[tail] = c; 
+      tail = (tail + 1) % cap; ++count; 
+    }
   }
   int pop() {
-    int c = queue[head]; head = (head + 1) % cap; in_queue[c] = 0; --count; return c;
+    int c = queue[head]; 
+    head = (head + 1) % cap; 
+    in_queue[c] = 0; 
+    --count; 
+    return c;
   }
   /** Enqueue every constraint that depends on variable `vid`. */
   void activate(int vid) {
-    for(int k = csr_offset[vid]; k < csr_offset[vid + 1]; ++k) { push(csr[k]); }
+    for(int k = csr_offset[vid]; k < csr_offset[vid + 1]; ++k) { 
+      push(csr[k]); 
+    }
   }
-  void activate_all() { for(int c = 0; c < nconsts; ++c) { push(c); } }
-  void reset()        { while(count > 0) { pop(); } }
+  void activate_all() { 
+    for(int c = 0; c < nconsts; ++c) { 
+      push(c); 
+    } 
+  }
+  void reset() { while(count > 0) { pop(); } }
   bool empty() const  { return count == 0; }
 
   /** Drain the queue to a fixpoint. run(c) executes constraint c and must call activate()
@@ -133,7 +152,10 @@ public:
   template <class Run, class Stop>
   int fixpoint(const Run& run, const Stop& must_stop) {
     int iterations = 0;
-    while(!empty() && !must_stop()) { run(pop()); ++iterations; }
+    while(!empty() && !must_stop()) { 
+      run(pop()); 
+      ++iterations; 
+    }
     return iterations;
   }
 };
@@ -147,13 +169,15 @@ struct Worker {
   // snapshot_type<decltype(alloc)>, and we pass store.get_allocator() (= StoreAlloc),
   // not BasicAlloc.
   //
-  // PLACEHOLDER VALUE: the constructor below takes this snapshot immediately, before the
-  // root node has been propagated, so at construction time it captures the unpropagated
-  // domains rather than the real root. Whoever adds backtracking must re-take this snapshot
-  // (store.snapshot(...)) after the root fixpoint completes and before anything reads or
-  // restores from it. Skipping that re-take will not crash -- the field will already hold a
-  // value -- it will just make backtracking silently restore to the weaker, unpropagated
-  // root instead of the real one.
+  // PLACEHOLDER VALUE at construction: the constructor below takes this snapshot
+  // immediately, before the root node has been propagated, so it captures the unpropagated
+  // domains rather than the real root. The real snapshot is taken in cpu_solve3's main
+  // search loop, exactly once, at the iteration where W.depth == 0, right after that
+  // iteration's fixpoint and before the first branch is pushed. It has to be taken there and
+  // not earlier: every later backtrack restores this snapshot without re-running any
+  // propagator, which is sound only if the snapshot is itself already a propagation
+  // fixpoint -- an unpropagated snapshot would let backtracking silently restore a domain
+  // some propagator never got the chance to narrow.
   IStore::snapshot_type<StoreAlloc> root_snapshot;
   // The cursor values to restore on backtracking. Without subproblem splitting the root is
   // the whole tree, so these stay at their initial values.
@@ -254,7 +278,9 @@ void move_cursor_to_next_unassigned(const SharedProblem& P, Worker& W) {
     int n = strategy_size(P, W.current_strategy);
     while(W.next_unassigned_var < n) {
       const Itv& dom = dom_at(P, W, W.current_strategy, W.next_unassigned_var);
-      if(dom.lb().value() != dom.ub().value()) { return; }   // non-singleton -> stop
+      if(dom.lb().value() != dom.ub().value()) { 
+        return; 
+      }   // non-singleton -> stop
       W.next_unassigned_var++;
     }
     // Every variable in this strategy is a singleton -- only then move to the next one.
@@ -264,7 +290,11 @@ void move_cursor_to_next_unassigned(const SharedProblem& P, Worker& W) {
   }
 }
 
-enum class SelectResult { SPLIT, ALL_ASSIGNED, NO_SPLITTABLE };
+enum class SelectResult { 
+  SPLIT, 
+  ALL_ASSIGNED, 
+  NO_SPLITTABLE 
+};
 
 /** A fold-left tournament: pick the variable in [from, n) with the best key, ties broken by
  *  the smallest index.
@@ -288,9 +318,16 @@ bool pick_best_by_key(const SharedProblem& P, const Worker& W, int s, int from,
   decltype(key(std::declval<const Itv&>())) best;
   for(int i = from; i < n; ++i) {
     const Itv& dom = dom_at(P, W, s, i);
-    if(!is_splittable(dom)) { continue; }
-    if(best_i == -1) { best = key(dom); best_i = i; }
-    else if(best.meet(key(dom))) { best_i = i; }
+    if(!is_splittable(dom)) { 
+      continue; 
+    }
+    if(best_i == -1) { 
+      best = key(dom); 
+      best_i = i; 
+    }
+    else if(best.meet(key(dom))) { 
+      best_i = i; 
+    }
   }
   if(best_i == -1) { return false; }
   out = var_at(P, s, best_i);
@@ -312,7 +349,10 @@ bool pick_by_order(const SharedProblem& P, const Worker& W, int s, int from, AVa
     case lala::VariableOrder::RANDOM: {
       int n = strategy_size(P, s);
       for(int i = from; i < n; ++i) {
-        if(is_splittable(dom_at(P, W, s, i))) { out = var_at(P, s, i); return true; }
+        if(is_splittable(dom_at(P, W, s, i))) { 
+          out = var_at(P, s, i); 
+          return true; 
+        }
       }
       return false;
     }
@@ -329,7 +369,8 @@ bool pick_by_order(const SharedProblem& P, const Worker& W, int s, int from, AVa
       return pick_best_by_key(P, W, s, from,
         [](const Itv& dom){ return UB2(dom.lb().value()); }, out);
     default:
-      assert(false); return false;
+      assert(false); 
+      return false;
   }
 }
 
@@ -418,6 +459,28 @@ void push_decision(Worker& W, AVar x, lala::ValueOrder vo) {
   ++W.depth;
 }
 
+/** Record one solution. \return true means the search should stop early
+ *  (stop_after_n_solutions).
+ *  Using lb(obj) is correct for both ways a leaf can turn out to be entirely a solution:
+ *    - at ALL_ASSIGNED, obj is a singleton, so lb == ub
+ *    - at a NO_SPLITTABLE rescue, every propagator is entailed, so the whole box is a
+ *      solution and lb(obj) is the best value within it (no caller takes this path yet)
+ *  The output itself is reused directly from cp.on_solution_node() (common_solving.hpp:
+ *  869-874), which already handles the MiniZinc output format, restoring the variables the
+ *  simplifier eliminated, and stop_after_n_solutions. */
+bool record_solution(const SharedProblem& P, Worker& W, CPT& cp) {
+  if(!P.obj_var.is_untyped()) {
+    value_t v = W.store.project(P.obj_var).lb().value();
+    if(W.has_best && v >= W.best_bound) { 
+      return false; 
+    }
+    W.best_bound = v;
+    W.has_best = true;
+  }
+  W.store.extract(W.best_store);      // vstore.hpp:542 -- copies the whole data array and marks it non-bot
+  return cp.on_solution_node();
+}
+
 } // namespace cpu3
 
 void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
@@ -450,9 +513,10 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
     if(mask & 0b001) { W.wl.activate(bc.z.vid()); }
   };
 
-  // Dive: repeatedly propagate to a fixpoint, pick a branching variable, and descend into
-  // its left child. This task never backtracks -- the loop stops at the first leaf, whether
-  // that is a full assignment, a failed store, or a point where nothing is left to branch on.
+  // Repeatedly propagate to a fixpoint, pick a branching variable, and descend into a
+  // child; when a leaf is reached (a full assignment, a failed store, or nothing left to
+  // branch on), backtrack to the next unexplored sibling by restoring the root snapshot and
+  // replaying the decisions still on the path, until the whole tree has been explored.
   W.wl.activate_all();
   W.depth = 0;
   W.current_strategy    = P.first_strategy;
@@ -460,43 +524,102 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
   W.has_best = false;
 
   while(true) {
-    if(must_quit(cp) || !check_timeout(cp, start)) { break; }
+    if(must_quit(cp) || !check_timeout(cp, start)) { 
+      break; 
+    }
 
+    // -- II. Propagate to a fixpoint --
     auto t = W.stats.start_timer_host();
     W.stats.fixpoint_iterations += W.wl.fixpoint(run, [&]{ return W.store.is_bot(); });
     t = W.stats.stop_timer(Timer::FIXPOINT, t);
 
-    W.stats.nodes++;
+    // -- III. Analyze the node, then branch --
+    W.stats.nodes++;                                        // a local version of on_node()'s four lines
     W.stats.depth_max = battery::max(W.stats.depth_max, W.depth);
-
-    if(W.store.is_bot()) { W.stats.fails++; break; }   // whoever adds backtracking replaces this break with a backtrack step
-
-    // ALL_ASSIGNED (a full solution) and NO_SPLITTABLE (an unbounded variable blocks every
-    // remaining strategy) each need their own follow-up handling later; for now both just
-    // stop the dive.
-    AVar x;  lala::ValueOrder vo;
-    auto r = cpu3::select_branching_var(P, W, x, vo);
-    if(r != cpu3::SelectResult::SPLIT) { break; }
-
-    cpu3::push_decision(W, x, vo);
-    auto& b = W.decisions[W.depth - 1];
-    if(cp.config.verbose_solving >= 3) {
-      const Itv& d0 = W.store.project(b.var);
-      printf("%% D%d split v%d [%lld..%lld] -> L[%lld..%lld] R[%lld..%lld]\n",
-        W.depth - 1, b.var.vid(),
-        (long long)d0.lb().value(), (long long)d0.ub().value(),
-        (long long)b.children[0].lb().value(), (long long)b.children[0].ub().value(),
-        (long long)b.children[1].lb().value(), (long long)b.children[1].ub().value());
+    bool stop_now = (W.stats.nodes >= cp.config.stop_after_n_nodes);
+    if(stop_now) { 
+      W.stats.exhaustive = false; 
     }
-    // decision-driven activate; run() above is the propagation-driven one
-    if(W.store.embed(b.var, b.next())) { W.wl.activate(b.var.vid()); }
+
+    bool is_leaf;
+    if(W.store.is_bot()) {
+      W.stats.fails++;
+      is_leaf = true;
+    }
+    else {
+      if(W.depth == 0) {                    // exactly once: take the fixpoint snapshot
+        W.root_snapshot = W.store.snapshot(W.store.get_allocator());
+        W.root_strategy = W.current_strategy;
+        W.root_next_var = W.next_unassigned_var;
+      }
+      AVar x;  lala::ValueOrder vo;
+      auto r = cpu3::select_branching_var(P, W, x, vo);
+      if(r == cpu3::SelectResult::SPLIT) {
+        cpu3::push_decision(W, x, vo);
+        auto& b = W.decisions[W.depth - 1];
+        if(cp.config.verbose_solving >= 3) {
+          const Itv& d0 = W.store.project(b.var);
+          printf("%% D%d split v%d [%lld..%lld] -> L[%lld..%lld] R[%lld..%lld]\n",
+            W.depth - 1, b.var.vid(),
+            (long long)d0.lb().value(), (long long)d0.ub().value(),
+            (long long)b.children[0].lb().value(), (long long)b.children[0].ub().value(),
+            (long long)b.children[1].lb().value(), (long long)b.children[1].ub().value());
+        }
+        // decision-driven activate; run() above is the propagation-driven one
+        if(W.store.embed(b.var, b.next())) { 
+          W.wl.activate(b.var.vid()); 
+        }
+        is_leaf = false;
+      }
+      else {
+        // ALL_ASSIGNED means every variable is now a singleton: a solution was found.
+        // NO_SPLITTABLE (an unbounded variable blocks every remaining strategy) is treated
+        // as an ordinary leaf below, with no solution recorded -- entailment-based rescue
+        // for it is future work.
+        is_leaf = true;
+        if(r == cpu3::SelectResult::ALL_ASSIGNED) {
+          stop_now |= cpu3::record_solution(P, W, cp);
+        }
+      }
+    }
+    if(stop_now) { break; }
+
+    // -- IV. Backtrack --
+    if(is_leaf) {
+      if(W.depth == 0) { 
+        break; 
+      }                           // the root is itself a leaf -- search complete
+      auto& last = W.decisions[W.depth - 1];
+      int next_depth = last.ropes[last.current_idx];
+      if(next_depth == -1) { 
+        break; 
+      }                       // the whole tree has been searched
+      W.depth = next_depth;
+
+      W.wl.reset();                         // an is_bot early exit can leave stale entries behind
+      // Restoring widens domains back to the root. Widened variables need no activation:
+      // root_snapshot is a propagation fixpoint, so every constraint is already satisfied
+      // there. Only the replayed decisions narrow anything, so only they are activated.
+      W.store.restore(W.root_snapshot);
+      W.current_strategy    = W.root_strategy;
+      W.next_unassigned_var = W.root_next_var;
+
+      // Ancestors use current() (read in place); the deepest level uses next() (advances
+      // current_idx). These cannot be merged: using current() everywhere would re-apply the
+      // left branch and loop forever, and using next() everywhere would advance the
+      // ancestors' current_idx and corrupt the decision path.
+      for(int i = 0; i < W.depth - 1; ++i) {
+        if(W.store.embed(W.decisions[i].var, W.decisions[i].current())) {
+          W.wl.activate(W.decisions[i].var.vid());          // decision-driven activate: replaying an ancestor
+        }
+      }
+      auto& b = W.decisions[W.depth - 1];
+      if(W.store.embed(b.var, b.next())) {
+        W.wl.activate(b.var.vid());                         // decision-driven activate: the new sibling branch
+      }
+    }
     W.stats.stop_timer(Timer::SEARCH, t);
   }
-  // NOTE: W.root_snapshot still holds the placeholder value taken in Worker's constructor,
-  // before the loop above ran its first fixpoint. This loop dives only and never backtracks,
-  // so the snapshot is still never re-taken. Whoever adds backtracking must re-take it right
-  // after the loop's first fixpoint (i.e. before the first branch is pushed), or backtracking
-  // will silently restore to that weaker, unpropagated root.
   cp.print_final_solution();
   cp.print_mzn_statistics();
 }
