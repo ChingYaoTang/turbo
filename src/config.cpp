@@ -168,6 +168,9 @@ Configuration<battery::standard_allocator> parse_args(int argc, char** argv) {
     else if(architecture == "cpu2") {
       config.arch = Arch::CPU2;
     }
+    else if(architecture == "cpu3") {
+      config.arch = Arch::CPU3;
+    }
     else if(architecture == "hybrid") {
       config.arch = Arch::HYBRID;
     }

@@ -2,6 +2,7 @@
 
 #include <iostream>
 #include "cpu_solving.hpp"
+#include "cpu_solving_parallel.hpp"
 
 /** IPC abstract domain only works when REDUCE_PTX_SIZE is activated due to numerous nested recursive calls. */
 #ifdef TURBO_IPC_ABSTRACT_DOMAIN
@@ -33,6 +34,9 @@ int main(int argc, char** argv) {
     }
     else if(config.arch == Arch::CPU2) {
       cpu_solve2(config);
+    }
+    else if(config.arch == Arch::CPU3) {
+      cpu_solve3(config);
     }
 #ifndef DISABLE_FULL_GPU_SOLVING
     else if(config.arch == Arch::GPU) {
