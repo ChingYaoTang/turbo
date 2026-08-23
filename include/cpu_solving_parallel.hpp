@@ -191,6 +191,233 @@ struct Worker {
   {}
 };
 
+/** How many variables a strategy covers.
+ *  An empty `vars` is the existing convention meaning "this strategy applies to every
+ *  variable in the store". */
+inline int strategy_size(const SharedProblem& P, int s) {
+  const auto& vars = P.strategies[s].vars;
+  return vars.empty() ? P.num_vars : static_cast<int>(vars.size());
+}
+
+/** The **dom**ain (interval) of "the (s, i)-th variable".
+ *  Naming: dom = domain; at = located at position (strategy s, index i) -- not a depth,
+ *  not a point in time.
+ *  Index i carries two different meanings:
+ *    - vars is non-empty -> i indexes that strategy's own variable list; the store position
+ *      is vars[i].vid()
+ *    - vars is empty -> by convention "applies to every variable"; i is directly the store's
+ *      variable number */
+inline const Itv& dom_at(const SharedProblem& P, const Worker& W, int s, int i) {
+  const auto& vars = P.strategies[s].vars;
+  return vars.empty() ? W.store[i] : W.store[vars[i].vid()];
+}
+
+/** The AVar itself for "the (s, i)-th variable". Index semantics match dom_at.
+ *  Division of labour: dom_at is for "comparing" during a scan; var_at is for
+ *  "recording the decision / embedding" once a variable has been chosen. */
+inline AVar var_at(const SharedProblem& P, int s, int i) {
+  const auto& vars = P.strategies[s].vars;
+  return vars.empty() ? AVar{P.var_aty, i} : vars[i];
+}
+
+/** The three conditions under which we may branch on this variable.
+ *  This is the strict form (both sides must be bounded), not SplitStrategy's "only check
+ *  the side the value order needs": the weaker check does not block non-termination --
+ *  x in [0, +inf) with indomain_min would produce x=0/x>0 -> x=1/x>1 -> ... an infinite
+ *  descent. */
+inline bool is_splittable(const Itv& dom) {
+  return dom.lb().value() != dom.ub().value()
+      && !dom.lb().is_top() && !dom.ub().is_top();
+}
+
+/** Advance the cursor to the first unassigned (non-singleton) variable.
+ *
+ *  INVARIANT: a cursor may only advance because of a PERMANENT property.
+ *    - singleton is permanent: a domain only narrows as the search descends, so a singleton
+ *      never turns back into an interval. Advancing past it is safe.
+ *    - unbounded is TEMPORARY: propagation may give the variable finite bounds later.
+ *      Advancing past it would permanently abandon that variable on this path.
+ *  Violating this loses solutions silently. Two known violations exist: one mixes
+ *  "non-singleton" and "both bounds finite" into a single guard and then advances the cursor
+ *  to the selected index (barebones_dive_and_solve.hpp:258, :302, :317); the other advances
+ *  the strategy cursor because "this strategy currently has nothing splittable", which is
+ *  equally temporary. The correct behaviour is SplitStrategy::move_to_next_unassigned_var
+ *  (split_strategy.hpp:218-232).
+ *
+ *  Deliberately NOT named ..._branching: the cursor tracks the boundary of the assigned
+ *  prefix, not the variable we will branch on. They differ for two independent reasons:
+ *  (a) the variable it stops at may be unbounded and therefore unsplittable;
+ *  (b) FIRST_FAIL and friends pick some other variable in [cursor, n).
+ */
+void move_cursor_to_next_unassigned(const SharedProblem& P, Worker& W) {
+  while(W.current_strategy < static_cast<int>(P.strategies.size())) {
+    int n = strategy_size(P, W.current_strategy);
+    while(W.next_unassigned_var < n) {
+      const Itv& dom = dom_at(P, W, W.current_strategy, W.next_unassigned_var);
+      if(dom.lb().value() != dom.ub().value()) { return; }   // non-singleton -> stop
+      W.next_unassigned_var++;
+    }
+    // Every variable in this strategy is a singleton -- only then move to the next one.
+    // Resetting to 0 is not going backwards -- the index space just changed underneath it.
+    W.current_strategy++;
+    W.next_unassigned_var = 0;
+  }
+}
+
+enum class SelectResult { SPLIT, ALL_ASSIGNED, NO_SPLITTABLE };
+
+/** A fold-left tournament: pick the variable in [from, n) with the best key, ties broken by
+ *  the smallest index.
+ *
+ *  The key does two things at once:
+ *    (1) extracts the value being compared (width / upper bound / lower bound)
+ *    (2) encodes the comparison direction through its return type (UB2 or LB2) -- ZUB's
+ *        meet is min, ZLB's meet is max.
+ *  So all four variable orders share this one loop; only the lambda passed in differs.
+ *
+ *  The single line `best.meet(challenger)` both "updates the best value" and "answers
+ *  whether to switch index": it only returns true on a STRICT improvement
+ *  (arith_bound.hpp:247-255), so on a tie best_i is left unchanged -- tie-breaking is
+ *  "smallest index", matching SplitStrategy. */
+template <class KeyFn>
+bool pick_best_by_key(const SharedProblem& P, const Worker& W, int s, int from,
+                      KeyFn key, AVar& out)
+{
+  int n = strategy_size(P, s);
+  int best_i = -1;
+  decltype(key(std::declval<const Itv&>())) best;
+  for(int i = from; i < n; ++i) {
+    const Itv& dom = dom_at(P, W, s, i);
+    if(!is_splittable(dom)) { continue; }
+    if(best_i == -1) { best = key(dom); best_i = i; }
+    else if(best.meet(key(dom))) { best_i = i; }
+  }
+  if(best_i == -1) { return false; }
+  out = var_at(P, s, best_i);
+  return true;
+}
+
+/** Starting from strategy s, index from, pick one splittable variable following that
+ *  strategy's variable order.
+ *  READ-ONLY: Worker is declared const, so the compiler guarantees this never touches the
+ *  cursor. */
+bool pick_by_order(const SharedProblem& P, const Worker& W, int s, int from, AVar& out) {
+  const auto& strat = P.strategies[s];
+  switch(strat.var_order) {
+    // INPUT_ORDER / RANDOM want the "first" splittable variable, so they leave as soon as
+    // one is found. RANDOM follows the same path because randomisation already happened
+    // once, during preprocess, when shuffle_random_strategies shuffled vars
+    // (split_strategy.hpp:468-481).
+    case lala::VariableOrder::INPUT_ORDER:
+    case lala::VariableOrder::RANDOM: {
+      int n = strategy_size(P, s);
+      for(int i = from; i < n; ++i) {
+        if(is_splittable(dom_at(P, W, s, i))) { out = var_at(P, s, i); return true; }
+      }
+      return false;
+    }
+    case lala::VariableOrder::FIRST_FAIL:
+      return pick_best_by_key(P, W, s, from,
+        [](const Itv& dom){ return UB2(dom.ub().value() - dom.lb().value()); }, out);
+    case lala::VariableOrder::ANTI_FIRST_FAIL:
+      return pick_best_by_key(P, W, s, from,
+        [](const Itv& dom){ return LB2(dom.ub().value() - dom.lb().value()); }, out);
+    case lala::VariableOrder::LARGEST:
+      return pick_best_by_key(P, W, s, from,
+        [](const Itv& dom){ return LB2(dom.ub().value()); }, out);
+    case lala::VariableOrder::SMALLEST:
+      return pick_best_by_key(P, W, s, from,
+        [](const Itv& dom){ return UB2(dom.lb().value()); }, out);
+    default:
+      assert(false); return false;
+  }
+}
+
+/** Called once per node by the main loop's step III.
+ *  (1) advance the cursor (the only place allowed to change that state)
+ *  (2) read-only scan, across strategies, for a splittable variable -- when none is found,
+ *      both cursors are left untouched, and the next node will retry the full scan from
+ *      scratch (an unbounded variable may have been pinned down by propagation by then). */
+SelectResult select_branching_var(const SharedProblem& P, Worker& W,
+                                  AVar& out, lala::ValueOrder& vo)
+{
+  move_cursor_to_next_unassigned(P, W);
+  if(W.current_strategy >= static_cast<int>(P.strategies.size())) {
+    return SelectResult::ALL_ASSIGNED;
+  }
+  for(int s = W.current_strategy; s < static_cast<int>(P.strategies.size()); ++s) {
+    int from = (s == W.current_strategy) ? W.next_unassigned_var : 0;
+    if(pick_by_order(P, W, s, from, out)) {
+      vo = P.strategies[s].val_order;
+      return SelectResult::SPLIT;
+    }
+  }
+  return SelectResult::NO_SPLITTABLE;
+}
+
+/** Push a branching decision onto the decisions stack.
+ *  The four value-order formulas are transcribed to match barebones::push_decision
+ *  (barebones_dive_and_solve.hpp:355-394), which is already proven equivalent to
+ *  SplitStrategy::make_branch (design spec S6.4).
+ *  Pure arithmetic, zero heap allocation -- contrast SplitStrategy, which builds a TFormula
+ *  and runs the formula interpreter twice per node. */
+void push_decision(Worker& W, AVar x, lala::ValueOrder vo) {
+  if(W.depth == static_cast<int>(W.decisions.size())) {
+    W.decisions.resize(W.decisions.size() * 2);
+  }
+  auto& b = W.decisions[W.depth];
+  b.var = x;
+  b.current_idx = -1;
+
+  const Itv& dom = W.store.project(x);
+  value_t l = dom.lb().value(), u = dom.ub().value();
+  assert(l != u);                               // guaranteed by is_splittable
+
+  switch(vo) {
+    case lala::ValueOrder::MIN:
+      b.children[0] = Itv(l);
+      b.children[1] = Itv(l + value_t{1}, dom.ub());
+      break;
+    case lala::ValueOrder::MAX:
+      b.children[0] = Itv(u);
+      b.children[1] = Itv(dom.lb(), u - value_t{1});
+      break;
+    case lala::ValueOrder::SPLIT: {
+      // Written as l+(u-l)/2 rather than (l+u)/2 to avoid overflow.
+      // Identical to SplitStrategy's median().lb() = l + fdiv(u-l, 2), since u >= l implies
+      // u-l >= 0.
+      value_t mid = l + (u - l) / value_t{2};
+      b.children[0] = Itv(dom.lb(), mid);
+      b.children[1] = Itv(mid + value_t{1}, dom.ub());
+      break;
+    }
+    case lala::ValueOrder::REVERSE_SPLIT: {
+      value_t mid = l + (u - l) / value_t{2};
+      b.children[0] = Itv(mid + value_t{1}, dom.ub());
+      b.children[1] = Itv(dom.lb(), mid);
+      break;
+    }
+    default: assert(false);                     // MEDIAN does not apply to the interval domain
+  }
+
+  // ropes[k] answers "if child k turns out to be a leaf, what should W.depth become".
+  // W.depth == k means k decisions have been made, i.e. we stand at tree depth k;
+  // decisions[i] is the decision made at tree depth i and its children sit at depth i+1.
+  // ropes[0]: the left child is done but the right one still needs exploring, and both sit
+  //           at the same depth, hence depth+1.
+  // ropes[1]: the right child being a leaf means this decision is exhausted, which is the
+  //           same situation as "the parent's current subtree is exhausted" -- and the parent
+  //           already answered that question when it was pushed, so we inherit its answer.
+  //           This is valid because every ancestor's current_idx stays constant for as long
+  //           as this node lives: a parent only advances its current_idx when we backtrack
+  //           to it, and by then this node is dead.
+  b.ropes[0] = W.depth + 1;
+  b.ropes[1] = W.depth > 0
+             ? W.decisions[W.depth - 1].ropes[W.decisions[W.depth - 1].current_idx]
+             : -1;                              // the root decision is exhausted -> whole tree done
+  ++W.depth;
+}
+
 } // namespace cpu3
 
 void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
@@ -223,18 +450,53 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
     if(mask & 0b001) { W.wl.activate(bc.z.vid()); }
   };
 
-  // Root node: one full propagation.
+  // Dive: repeatedly propagate to a fixpoint, pick a branching variable, and descend into
+  // its left child. This task never backtracks -- the loop stops at the first leaf, whether
+  // that is a full assignment, a failed store, or a point where nothing is left to branch on.
   W.wl.activate_all();
-  auto t = W.stats.start_timer_host();
-  W.stats.fixpoint_iterations += W.wl.fixpoint(run, [&]{ return W.store.is_bot(); });
-  W.stats.stop_timer(Timer::FIXPOINT, t);
-  W.stats.nodes++;
-  W.stats.depth_max = battery::max(W.stats.depth_max, W.depth);
-  if(W.store.is_bot()) { W.stats.fails++; }
+  W.depth = 0;
+  W.current_strategy    = P.first_strategy;
+  W.next_unassigned_var = 0;
+  W.has_best = false;
+
+  while(true) {
+    if(must_quit(cp) || !check_timeout(cp, start)) { break; }
+
+    auto t = W.stats.start_timer_host();
+    W.stats.fixpoint_iterations += W.wl.fixpoint(run, [&]{ return W.store.is_bot(); });
+    t = W.stats.stop_timer(Timer::FIXPOINT, t);
+
+    W.stats.nodes++;
+    W.stats.depth_max = battery::max(W.stats.depth_max, W.depth);
+
+    if(W.store.is_bot()) { W.stats.fails++; break; }   // whoever adds backtracking replaces this break with a backtrack step
+
+    // ALL_ASSIGNED (a full solution) and NO_SPLITTABLE (an unbounded variable blocks every
+    // remaining strategy) each need their own follow-up handling later; for now both just
+    // stop the dive.
+    AVar x;  lala::ValueOrder vo;
+    auto r = cpu3::select_branching_var(P, W, x, vo);
+    if(r != cpu3::SelectResult::SPLIT) { break; }
+
+    cpu3::push_decision(W, x, vo);
+    auto& b = W.decisions[W.depth - 1];
+    if(cp.config.verbose_solving >= 3) {
+      const Itv& d0 = W.store.project(b.var);
+      printf("%% D%d split v%d [%lld..%lld] -> L[%lld..%lld] R[%lld..%lld]\n",
+        W.depth - 1, b.var.vid(),
+        (long long)d0.lb().value(), (long long)d0.ub().value(),
+        (long long)b.children[0].lb().value(), (long long)b.children[0].ub().value(),
+        (long long)b.children[1].lb().value(), (long long)b.children[1].ub().value());
+    }
+    // decision-driven activate; run() above is the propagation-driven one
+    if(W.store.embed(b.var, b.next())) { W.wl.activate(b.var.vid()); }
+    W.stats.stop_timer(Timer::SEARCH, t);
+  }
   // NOTE: W.root_snapshot still holds the placeholder value taken in Worker's constructor,
-  // before this propagation ran. Once a search loop exists, it must re-take the snapshot
-  // here -- after the root fixpoint above, before any branching -- or backtracking will
-  // silently restore to that weaker, unpropagated root.
+  // before the loop above ran its first fixpoint. This loop dives only and never backtracks,
+  // so the snapshot is still never re-taken. Whoever adds backtracking must re-take it right
+  // after the loop's first fixpoint (i.e. before the first branch is pushed), or backtracking
+  // will silently restore to that weaker, unpropagated root.
   cp.print_final_solution();
   cp.print_mzn_statistics();
 }
