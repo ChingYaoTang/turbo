@@ -523,9 +523,26 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
   W.next_unassigned_var = 0;
   W.has_best = false;
 
+  block_signal_ctrlc();
   while(true) {
-    if(must_quit(cp) || !check_timeout(cp, start)) { 
-      break; 
+    if(must_quit(cp) || !check_timeout(cp, start)) {
+      break;
+    }
+
+    // -- I. Apply the current best bound --
+    // The embed call doubles as the if-condition: it is itself the act of applying the
+    // bound, and its return value decides whether to activate.
+    // On a left branch the bound was already inherited from the parent -> embed returns
+    // false -> no activate (skips propagation that would find nothing new).
+    // After a backtrack, restore widens obj back to its root value -> embed returns true ->
+    // activate -> the bound's consequences get re-propagated.
+    // This replaces SearchTree::deduce_root's approach of folding the bound into the root
+    // and re-taking an unpropagated snapshot of it -- and is why root_snapshot here is
+    // always a fixpoint (design spec S7.1).
+    if(!P.obj_var.is_untyped() && W.has_best) {
+      if(W.store.embed(P.obj_var, Itv(Itv::LB::top(), Itv::UB(W.best_bound - cpu3::value_t{1})))) {
+        W.wl.activate(P.obj_var.vid());   // bound-driven activate: re-propagate the strengthened objective
+      }
     }
 
     // -- II. Propagate to a fixpoint --
