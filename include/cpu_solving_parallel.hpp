@@ -399,7 +399,7 @@ SelectResult select_branching_var(const SharedProblem& P, Worker& W,
 /** Push a branching decision onto the decisions stack.
  *  The four value-order formulas are transcribed to match barebones::push_decision
  *  (barebones_dive_and_solve.hpp:355-394), which is already proven equivalent to
- *  SplitStrategy::make_branch (design spec S6.4).
+ *  SplitStrategy::make_branch (split_strategy.hpp:266-289, dispatched from :423-437).
  *  Pure arithmetic, zero heap allocation -- contrast SplitStrategy, which builds a TFormula
  *  and runs the formula interpreter twice per node. */
 void push_decision(Worker& W, AVar x, lala::ValueOrder vo) {
@@ -464,7 +464,8 @@ void push_decision(Worker& W, AVar x, lala::ValueOrder vo) {
  *  Using lb(obj) is correct for both ways a leaf can turn out to be entirely a solution:
  *    - at ALL_ASSIGNED, obj is a singleton, so lb == ub
  *    - at a NO_SPLITTABLE rescue, every propagator is entailed, so the whole box is a
- *      solution and lb(obj) is the best value within it (no caller takes this path yet)
+ *      solution and lb(obj) is the best value within it (the rescue branch in
+ *      cpu_solve3's main loop takes this path)
  *  The output itself is reused directly from cp.on_solution_node() (common_solving.hpp:
  *  869-874), which already handles the MiniZinc output format, restoring the variables the
  *  simplifier eliminated, and stop_after_n_solutions. */
@@ -479,6 +480,37 @@ bool record_solution(const SharedProblem& P, Worker& W, CPT& cp) {
   }
   W.store.extract(W.best_store);      // vstore.hpp:542 -- copies the whole data array and marks it non-bot
   return cp.on_solution_node();
+}
+
+/** Whether every propagator is currently entailed. O(C).
+ *  Only called on the NO_SPLITTABLE rescue path -- the ordinary path uses the free
+ *  cursor-based test instead, so the search avoids paying for this scan at every node.
+ *  cpu_solve2 pays a per-node scan too, but a different one: is_extractable is an O(V)
+ *  singleton check (vstore.hpp:498-510), not an O(C) entailment scan like this one. */
+inline bool all_entailed(const SharedProblem& P, const Worker& W) {
+  for(int i = 0; i < P.num_constraints; ++i) {
+    if(!P.iprop.ask(i)) { return false; }
+  }
+  return true;
+}
+
+/** Pin every non-singleton variable to a finite representative value.
+ *  Only sound when every propagator is entailed: the constraints then hold over the whole
+ *  remaining box, so any point inside it is a solution and one may be picked freely.
+ *  The representative is the finite side of the domain -- lb when it is finite, otherwise
+ *  ub, and 0 when the variable is free in both directions, which every such domain contains.
+ *  Narrowing the store here is safe because the caller turns this node into a leaf, and the
+ *  backtrack step restores the store from the root snapshot before anything else reads it. */
+inline void materialize_free_vars(const SharedProblem& P, Worker& W) {
+  for(int i = 0; i < P.num_vars; ++i) {
+    AVar x{P.var_aty, i};
+    const Itv& dom = W.store.project(x);
+    if(dom.lb().value() == dom.ub().value()) { continue; }   // already a singleton
+    value_t v = !dom.lb().is_top() ? dom.lb().value()
+              : !dom.ub().is_top() ? dom.ub().value()
+              : value_t{0};
+    W.store.embed(x, Itv(v));                                // Interval(value_type) is [v, v]
+  }
 }
 
 } // namespace cpu3
@@ -500,7 +532,12 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
     *cp.iprop,
     cp.store->vars(),
     cp.split->strategies_(),
-    cp.config.eps_var_order != "default" ? 1 : 0,   // skip the EPS strategy (design spec 4.4)
+    // Skip the EPS strategy. When -eps_var_order is given, push_eps_strategy inserts it at
+    // index 0 with an empty variable list (split_strategy.hpp:450-457), and an empty list
+    // means "every variable" -- so it would impose its own order on the whole tree in place
+    // of the search annotations the model declared. It exists to carve out subproblems for
+    // parallel search, which a sequential solver has no use for.
+    cp.config.eps_var_order != "default" ? 1 : 0,
     cp.minimize_obj_var,
     cp.store->aty());
   cpu3::Worker W(P, *cp.store, *cp.best, cp.stats);
@@ -538,7 +575,7 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
     // activate -> the bound's consequences get re-propagated.
     // This replaces SearchTree::deduce_root's approach of folding the bound into the root
     // and re-taking an unpropagated snapshot of it -- and is why root_snapshot here is
-    // always a fixpoint (design spec S7.1).
+    // always a fixpoint.
     if(!P.obj_var.is_untyped() && W.has_best) {
       if(W.store.embed(P.obj_var, Itv(Itv::LB::top(), Itv::UB(W.best_bound - cpu3::value_t{1})))) {
         W.wl.activate(P.obj_var.vid());   // bound-driven activate: re-propagate the strengthened objective
@@ -588,14 +625,46 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
         }
         is_leaf = false;
       }
-      else {
-        // ALL_ASSIGNED means every variable is now a singleton: a solution was found.
-        // NO_SPLITTABLE (an unbounded variable blocks every remaining strategy) is treated
-        // as an ordinary leaf below, with no solution recorded -- entailment-based rescue
-        // for it is future work.
+      else if(r == cpu3::SelectResult::ALL_ASSIGNED) {
+        // Every variable is a singleton: this leaf is a solution.
         is_leaf = true;
-        if(r == cpu3::SelectResult::ALL_ASSIGNED) {
+        stop_now |= cpu3::record_solution(P, W, cp);
+      }
+      else {
+        // NO_SPLITTABLE: an unbounded variable blocks every remaining strategy.
+        is_leaf = true;
+        // This subtree gets abandoned rather than searched -- at best a single point is
+        // reported in place of a whole box. Neither "all solutions enumerated" nor "optimum
+        // proven" holds any more, so the result must not be reported as exhaustive.
+        // Without this line the final separator claims ===== UNSATISFIABLE ===== for a
+        // satisfiable instance, or ========== for an unproven optimum.
+        W.stats.exhaustive = false;
+        if(!P.obj_var.is_untyped() && W.store.project(P.obj_var).lb().is_top()) {
+          // This is an optimization problem (turbo normalizes maximization into a
+          // minimization objective, so an infinite lower bound is the only case to check)
+          // and the objective itself has no finite lower bound within this box: there is no
+          // best point to single out here. Materializing one anyway would pin the objective
+          // to the only finite side available -- its current upper bound -- and report that
+          // worst-within-the-box value as if it were a solution; the bound-tightening step
+          // would then keep re-entering this same unbounded box under a strictly stronger
+          // bound, without ever converging. Give up on this subtree instead of rescuing it.
+          if(cp.config.verbose_solving >= 1) {
+            printf("%% WARNING: objective has no finite lower bound, "
+                   "search is not exhaustive\n");
+          }
+        }
+        else if(cpu3::all_entailed(P, W)) {
+          // Every propagator holds over the whole remaining box, so any point in it is a
+          // solution. Pin the free variables to one such point so that what gets printed is
+          // a concrete assignment rather than an unbounded interval: the printer emits
+          // lb() per variable (solver_output.hpp:107, sort.hpp:92), which would otherwise
+          // render an unbounded lower bound as the top symbol.
+          cpu3::materialize_free_vars(P, W);
           stop_now |= cpu3::record_solution(P, W, cp);
+        }
+        else if(cp.config.verbose_solving >= 1) {
+          printf("%% WARNING: infinite element detected during branching, "
+                 "search is not exhaustive\n");
         }
       }
     }
