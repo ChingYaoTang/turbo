@@ -3,20 +3,25 @@
 // Sequential CPU solver, selected with -arch cpu3.
 //
 // Unlike -arch cpu and -arch cpu2, the depth-first search and the branch-and-bound loop
-// are written directly against VStore and PIR rather than composed from the SearchTree,
-// BAB and SplitStrategy abstract domains. Propagation is change-driven: a worklist
-// re-runs only the constraints whose variables changed, and the search seeds it from the
-// branching decisions themselves instead of recording which domains a backtrack touched.
+// are written directly against VStore and PIR rather than composed from the SearchTree, BAB and SplitStrategy abstract domains. 
+// Propagation is change-driven: a worklist re-runs only the constraints whose variables changed, 
+// and the search seeds it from the branching decisions themselves instead of recording which domains a backtrack touched.
 //
-// Solver state is split by write ownership -- SharedProblem is built once and then read
-// only, Worker holds everything one search thread mutates -- so a multi-threaded variant
-// can reuse the search loop unchanged.
+// Solver state is split by write ownership: 
+// SharedProblem is built once and then read only, 
+// Worker holds everything one search thread mutates, 
+// so a multi-threaded variant can reuse the search loop with only the entry point rewritten.
 
 #ifndef TURBO_CPU_SOLVING_PARALLEL_HPP
 #define TURBO_CPU_SOLVING_PARALLEL_HPP
 
 #include "common_solving.hpp"
 #include "lala/light_branch.hpp"
+
+// Like cpu_solve2 (cpu_solving.hpp:50-132), everything below reaches into PIR-only APIs --
+// load_deduce returning a bytecode, deduce_mask -- that PC does not provide, so this whole
+// unit only compiles against the PIR backend.
+#ifndef TURBO_IPC_ABSTRACT_DOMAIN
 
 namespace cpu3 {
 
@@ -31,8 +36,7 @@ using LB2      = typename Itv::LB::local_type;   // lower-bound lattice ZLB: mee
 using UB2      = typename Itv::UB::local_type;   // upper-bound lattice ZUB: meet = min
 using StrategiesType = battery::vector<lala::StrategyType<BasicAlloc>, BasicAlloc>;
 
-/** Built once, then frozen. A multi-threaded variant keeps one instance shared by all
- *  search threads. */
+/** Built once, then frozen. A multi-threaded variant keeps one instance shared by all search threads. */
 struct SharedProblem {
   // Not const: PIR::deduce_mask mutates the store through `sub` (pir.hpp:745 is non-const).
   // A multi-threaded variant moves this member into Worker: each search thread needs its own
@@ -43,7 +47,7 @@ struct SharedProblem {
   int num_constraints;
 
   // Reverse index (CSR): variable vid -> the constraints that depend on it.
-  battery::vector<int> csr;            // 3 * C ints
+  battery::vector<int> csr;            // at most 3 * C ints (operand de-duplication below)
   battery::vector<int> csr_offset;     // V + 1 ints; csr_offset[v]..csr_offset[v+1] are v's constraints
 
   const StrategiesType& strategies;
@@ -77,8 +81,8 @@ struct SharedProblem {
       for_each_dep(c, [&](int v){ ++csr_offset[v + 1]; });
     }
     // step 2: prefix sum -> CSR row offsets.
-    for(int v = 0; v < num_vars; ++v) { 
-      csr_offset[v + 1] += csr_offset[v]; 
+    for(int v = 0; v < num_vars; ++v) {
+      csr_offset[v + 1] += csr_offset[v];
     }
     // step3: setup csr[i], scatter constraint ids into csr vector.
     csr.resize(csr_offset[num_vars]);
@@ -118,29 +122,29 @@ public:
   {}
 
   void push(int c) {
-    if(!in_queue[c]) { 
-      in_queue[c] = 1; 
-      queue[tail] = c; 
-      tail = (tail + 1) % cap; ++count; 
+    if(!in_queue[c]) {
+      in_queue[c] = 1;
+      queue[tail] = c;
+      tail = (tail + 1) % cap; ++count;
     }
   }
   int pop() {
-    int c = queue[head]; 
-    head = (head + 1) % cap; 
-    in_queue[c] = 0; 
-    --count; 
+    int c = queue[head];
+    head = (head + 1) % cap;
+    in_queue[c] = 0;
+    --count;
     return c;
   }
   /** Enqueue every constraint that depends on variable `vid`. */
   void activate(int vid) {
-    for(int k = csr_offset[vid]; k < csr_offset[vid + 1]; ++k) { 
-      push(csr[k]); 
+    for(int k = csr_offset[vid]; k < csr_offset[vid + 1]; ++k) {
+      push(csr[k]);
     }
   }
-  void activate_all() { 
-    for(int c = 0; c < nconsts; ++c) { 
-      push(c); 
-    } 
+  void activate_all() {
+    for(int c = 0; c < nconsts; ++c) {
+      push(c);
+    }
   }
   void reset() { while(count > 0) { pop(); } }
   bool empty() const  { return count == 0; }
@@ -152,9 +156,9 @@ public:
   template <class Run, class Stop>
   int fixpoint(const Run& run, const Stop& must_stop) {
     int iterations = 0;
-    while(!empty() && !must_stop()) { 
-      run(pop()); 
-      ++iterations; 
+    while(!empty() && !must_stop()) {
+      run(pop());
+      ++iterations;
     }
     return iterations;
   }
@@ -172,15 +176,21 @@ struct Worker {
   // PLACEHOLDER VALUE at construction: the constructor below takes this snapshot
   // immediately, before the root node has been propagated, so it captures the unpropagated
   // domains rather than the real root. The real snapshot is taken in cpu_solve3's main
-  // search loop, exactly once, at the iteration where W.depth == 0, right after that
+  // search loop, at most once, at the iteration where W.depth == 0, right after that
   // iteration's fixpoint and before the first branch is pushed. It has to be taken there and
   // not earlier: every later backtrack restores this snapshot without re-running any
   // propagator, which is sound only if the snapshot is itself already a propagation
   // fixpoint -- an unpropagated snapshot would let backtracking silently restore a domain
   // some propagator never got the chance to narrow.
+  // Skipped entirely when the root store is already bot after that first fixpoint: the main
+  // loop breaks immediately on that same iteration (depth == 0, is_leaf), so no backtrack
+  // ever runs and this placeholder is never read.
   IStore::snapshot_type<StoreAlloc> root_snapshot;
   // The cursor values to restore on backtracking. Without subproblem splitting the root is
-  // the whole tree, so these stay at their initial values.
+  // the whole tree, so these end up equal to their initial values -- the depth-0 capture in
+  // cpu_solve3 assigns them every run, making that assignment dead today. The lines are kept
+  // rather than special-cased because a future subproblem variant starts its root cursor
+  // wherever the subproblem split left off, not at the strategy's initial position.
   int root_strategy;
   int root_next_var;
 
@@ -273,13 +283,13 @@ inline bool is_splittable(const Itv& dom) {
  *  (a) the variable it stops at may be unbounded and therefore unsplittable;
  *  (b) FIRST_FAIL and friends pick some other variable in [cursor, n).
  */
-void move_cursor_to_next_unassigned(const SharedProblem& P, Worker& W) {
+inline void move_cursor_to_next_unassigned(const SharedProblem& P, Worker& W) {
   while(W.current_strategy < static_cast<int>(P.strategies.size())) {
     int n = strategy_size(P, W.current_strategy);
     while(W.next_unassigned_var < n) {
       const Itv& dom = dom_at(P, W, W.current_strategy, W.next_unassigned_var);
-      if(dom.lb().value() != dom.ub().value()) { 
-        return; 
+      if(dom.lb().value() != dom.ub().value()) {
+        return;
       }   // non-singleton -> stop
       W.next_unassigned_var++;
     }
@@ -290,10 +300,10 @@ void move_cursor_to_next_unassigned(const SharedProblem& P, Worker& W) {
   }
 }
 
-enum class SelectResult { 
-  SPLIT, 
-  ALL_ASSIGNED, 
-  NO_SPLITTABLE 
+enum class SelectResult {
+  SPLIT,
+  ALL_ASSIGNED,
+  NO_SPLITTABLE
 };
 
 /** A fold-left tournament: pick the variable in [from, n) with the best key, ties broken by
@@ -318,15 +328,15 @@ bool pick_best_by_key(const SharedProblem& P, const Worker& W, int s, int from,
   decltype(key(std::declval<const Itv&>())) best;
   for(int i = from; i < n; ++i) {
     const Itv& dom = dom_at(P, W, s, i);
-    if(!is_splittable(dom)) { 
-      continue; 
+    if(!is_splittable(dom)) {
+      continue;
     }
-    if(best_i == -1) { 
-      best = key(dom); 
-      best_i = i; 
+    if(best_i == -1) {
+      best = key(dom);
+      best_i = i;
     }
-    else if(best.meet(key(dom))) { 
-      best_i = i; 
+    else if(best.meet(key(dom))) {
+      best_i = i;
     }
   }
   if(best_i == -1) { return false; }
@@ -338,7 +348,7 @@ bool pick_best_by_key(const SharedProblem& P, const Worker& W, int s, int from,
  *  strategy's variable order.
  *  READ-ONLY: Worker is declared const, so the compiler guarantees this never touches the
  *  cursor. */
-bool pick_by_order(const SharedProblem& P, const Worker& W, int s, int from, AVar& out) {
+inline bool pick_by_order(const SharedProblem& P, const Worker& W, int s, int from, AVar& out) {
   const auto& strat = P.strategies[s];
   switch(strat.var_order) {
     // INPUT_ORDER / RANDOM want the "first" splittable variable, so they leave as soon as
@@ -349,9 +359,9 @@ bool pick_by_order(const SharedProblem& P, const Worker& W, int s, int from, AVa
     case lala::VariableOrder::RANDOM: {
       int n = strategy_size(P, s);
       for(int i = from; i < n; ++i) {
-        if(is_splittable(dom_at(P, W, s, i))) { 
-          out = var_at(P, s, i); 
-          return true; 
+        if(is_splittable(dom_at(P, W, s, i))) {
+          out = var_at(P, s, i);
+          return true;
         }
       }
       return false;
@@ -369,17 +379,19 @@ bool pick_by_order(const SharedProblem& P, const Worker& W, int s, int from, AVa
       return pick_best_by_key(P, W, s, from,
         [](const Itv& dom){ return UB2(dom.lb().value()); }, out);
     default:
-      assert(false); 
+      assert(false);
       return false;
   }
 }
 
 /** Called once per node by the main loop's step III.
- *  (1) advance the cursor (the only place allowed to change that state)
- *  (2) read-only scan, across strategies, for a splittable variable -- when none is found,
- *      both cursors are left untouched, and the next node will retry the full scan from
- *      scratch (an unbounded variable may have been pinned down by propagation by then). */
-SelectResult select_branching_var(const SharedProblem& P, Worker& W,
+ *  (1) advances the cursor and is the only place that moves it FORWARD; the backtrack step
+ *      in cpu_solve3 (step IV below) additionally resets it wholesale to the root position,
+ *      which is conservative and can never skip a variable.
+ *  (2) is a read-only scan that never touches either cursor, so when nothing splittable is
+ *      found the next node re-scans from the same position -- propagation may have bounded
+ *      the blocking variable by then. */
+inline SelectResult select_branching_var(const SharedProblem& P, Worker& W,
                                   AVar& out, lala::ValueOrder& vo)
 {
   move_cursor_to_next_unassigned(P, W);
@@ -402,7 +414,7 @@ SelectResult select_branching_var(const SharedProblem& P, Worker& W,
  *  SplitStrategy::make_branch (split_strategy.hpp:266-289, dispatched from :423-437).
  *  Pure arithmetic, zero heap allocation -- contrast SplitStrategy, which builds a TFormula
  *  and runs the formula interpreter twice per node. */
-void push_decision(Worker& W, AVar x, lala::ValueOrder vo) {
+inline void push_decision(Worker& W, AVar x, lala::ValueOrder vo) {
   if(W.depth == static_cast<int>(W.decisions.size())) {
     W.decisions.resize(W.decisions.size() * 2);
   }
@@ -438,7 +450,19 @@ void push_decision(Worker& W, AVar x, lala::ValueOrder vo) {
       b.children[1] = Itv(dom.lb(), mid);
       break;
     }
-    default: assert(false);                     // MEDIAN does not apply to the interval domain
+    default:
+      // MEDIAN does not apply to the interval domain. Unreachable today -- it only arrives
+      // through an EPS-generated strategy, and cpu3 always skips the EPS strategy (see
+      // SharedProblem::first_strategy) -- but assert(false) alone compiles to nothing under
+      // NDEBUG, which is how release builds run. Without a guard that still fires there,
+      // execution would fall through leaving b.children[] holding whatever this decisions[]
+      // slot held from an earlier, unrelated node, and that stale domain would get embedded
+      // as if it were this split's outcome: a silently wrong answer rather than a crash.
+      // Fail loudly in every build instead.
+      assert(false);
+      printf("%% ERROR: push_decision received ValueOrder::MEDIAN, which the interval domain "
+             "does not support.\n");
+      exit(EXIT_FAILURE);
   }
 
   // ropes[k] answers "if child k turns out to be a leaf, what should W.depth become".
@@ -469,11 +493,11 @@ void push_decision(Worker& W, AVar x, lala::ValueOrder vo) {
  *  The output itself is reused directly from cp.on_solution_node() (common_solving.hpp:
  *  869-874), which already handles the MiniZinc output format, restoring the variables the
  *  simplifier eliminated, and stop_after_n_solutions. */
-bool record_solution(const SharedProblem& P, Worker& W, CPT& cp) {
+inline bool record_solution(const SharedProblem& P, Worker& W, CPT& cp) {
   if(!P.obj_var.is_untyped()) {
     value_t v = W.store.project(P.obj_var).lb().value();
-    if(W.has_best && v >= W.best_bound) { 
-      return false; 
+    if(W.has_best && v >= W.best_bound) {
+      return false;
     }
     W.best_bound = v;
     W.has_best = true;
@@ -483,10 +507,9 @@ bool record_solution(const SharedProblem& P, Worker& W, CPT& cp) {
 }
 
 /** Whether every propagator is currently entailed. O(C).
- *  Only called on the NO_SPLITTABLE rescue path -- the ordinary path uses the free
- *  cursor-based test instead, so the search avoids paying for this scan at every node.
- *  cpu_solve2 pays a per-node scan too, but a different one: is_extractable is an O(V)
- *  singleton check (vstore.hpp:498-510), not an O(C) entailment scan like this one. */
+ *  cpu_solve2 pays a strictly larger test at every node: SearchTree::is_extractable
+ *  delegates to PIR::is_extractable (pir.hpp:899-909), an O(C) ask loop followed by
+ *  VStore's O(V) singleton check. Here the O(C) scan runs only on the rescue path. */
 inline bool all_entailed(const SharedProblem& P, const Worker& W) {
   for(int i = 0; i < P.num_constraints; ++i) {
     if(!P.iprop.ask(i)) { return false; }
@@ -591,8 +614,8 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
     W.stats.nodes++;                                        // a local version of on_node()'s four lines
     W.stats.depth_max = battery::max(W.stats.depth_max, W.depth);
     bool stop_now = (W.stats.nodes >= cp.config.stop_after_n_nodes);
-    if(stop_now) { 
-      W.stats.exhaustive = false; 
+    if(stop_now) {
+      W.stats.exhaustive = false;
     }
 
     bool is_leaf;
@@ -620,13 +643,21 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
             (long long)b.children[1].lb().value(), (long long)b.children[1].ub().value());
         }
         // decision-driven activate; run() above is the propagation-driven one
-        if(W.store.embed(b.var, b.next())) { 
-          W.wl.activate(b.var.vid()); 
+        if(W.store.embed(b.var, b.next())) {
+          W.wl.activate(b.var.vid());
         }
         is_leaf = false;
       }
       else if(r == cpu3::SelectResult::ALL_ASSIGNED) {
         // Every variable is a singleton: this leaf is a solution.
+        // No entailment check is needed to reach that conclusion, unlike the NO_SPLITTABLE
+        // rescue below (see all_entailed) -- the argument is sound only because
+        // propagators here are in TNF: every constraint is x = y <op> z, so at a
+        // propagation fixpoint where x, y and z are all singletons, a constraint that
+        // disagreed with the values it was given would already have emptied a domain and
+        // driven the store to bot, rather than leaving it looking like a solution. This
+        // shortcut would silently print a non-solution on a backend that is not fully
+        // ternarized, or behind a propagator weaker than "meet the computed value".
         is_leaf = true;
         stop_now |= cpu3::record_solution(P, W, cp);
       }
@@ -636,7 +667,7 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
         // This subtree gets abandoned rather than searched -- at best a single point is
         // reported in place of a whole box. Neither "all solutions enumerated" nor "optimum
         // proven" holds any more, so the result must not be reported as exhaustive.
-        // Without this line the final separator claims ===== UNSATISFIABLE ===== for a
+        // Without this line the final separator claims =====UNSATISFIABLE===== for a
         // satisfiable instance, or ========== for an unproven optimum.
         W.stats.exhaustive = false;
         if(!P.obj_var.is_untyped() && W.store.project(P.obj_var).lb().is_top()) {
@@ -672,14 +703,14 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
 
     // -- IV. Backtrack --
     if(is_leaf) {
-      if(W.depth == 0) { 
-        break; 
-      }                           // the root is itself a leaf -- search complete
+      if(W.depth == 0) {
+        break;
+      } // the root is itself a leaf -- search complete
       auto& last = W.decisions[W.depth - 1];
       int next_depth = last.ropes[last.current_idx];
-      if(next_depth == -1) { 
-        break; 
-      }                       // the whole tree has been searched
+      if(next_depth == -1) {
+        break;
+      } // the whole tree has been searched
       W.depth = next_depth;
 
       W.wl.reset();                         // an is_bot early exit can leave stale entries behind
@@ -709,5 +740,11 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
   cp.print_final_solution();
   cp.print_mzn_statistics();
 }
+
+#else
+void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
+  printf("%% ERROR: -arch cpu3 requires the PIR backend (build without TURBO_IPC_ABSTRACT_DOMAIN).\n");
+}
+#endif
 
 #endif
