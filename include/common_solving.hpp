@@ -387,6 +387,18 @@ public:
       f->print();
       printf("\n");
     }
+    // The TCN format is a lower-level language (Booleans are integers), hence it is not checked.
+    if(config.input_format() != InputFormat::TCN) {
+      WFDiagnostic<basic_allocator_type> diag;
+      if(!is_wellformed(*f, VarEnv<basic_allocator_type>(), diag)) {
+        printf("%% The input formula is not well-formed.\n");
+        diag.print();
+        exit(EXIT_FAILURE);
+      }
+      if(config.verbose_solving) {
+        printf("%% Input formula is well-formed.\n");
+      }
+    }
     stats.print_stat("parsed_variables", num_quantified_vars(*f));
     stats.print_stat("parsed_constraints", num_constraints(*f));
     *f = eval(*f);
@@ -405,7 +417,7 @@ public:
   void add_minimize_objective_var(F& f, const F::Existential& max_var) {
     if(f.is(F::Seq)) {
       if(f.sig() == Sig::MAXIMIZE && f.seq(0).is_variable()) {
-        LVar<basic_allocator_type> minimize_obj("__MINIMIZE_OBJ");
+        SymID minimize_obj("__MINIMIZE_OBJ");
         f = F::make_binary(f,
           Sig::AND,
           F::make_binary(
@@ -413,8 +425,8 @@ public:
             Sig::AND,
             F::make_binary(
               F::make_lvar(f.seq(0).type(), minimize_obj),
-              Sig::EQ,
-              F::make_unary(Sig::NEG, f.seq(0)))));
+              battery::get<1>(max_var).is_real() ? Sig::REQ : Sig::ZEQ,
+              F::make_unary(battery::get<1>(max_var).is_real() ? Sig::RNEG : Sig::ZNEG, f.seq(0)))));
       }
       else if(f.sig() == Sig::AND) {
         for(int i = 0; i < f.seq().size(); ++i) {
