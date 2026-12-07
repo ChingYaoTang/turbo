@@ -79,6 +79,32 @@ inline int derive_subproblems_power(int explicit_power, size_t or_nodes, size_t 
   return p;
 }
 
+/** How many search threads to run: or_nodes, with 0 (no `-p` at all) meaning one, and an
+ *  out-of-range value refused.
+ *  Like derive_subproblems_power above this validates user input, so it reports on stderr. */
+inline size_t validated_num_workers(size_t or_nodes) {
+  // A worker is not a cheap object: WorkerSlot clones the store and the PIR shell for each one,
+  // and every worker but the first is an OS thread. An absurd `-p` is therefore not merely slow,
+  // it fails -- and it fails in the worst place, because the first throw from std::thread's
+  // constructor or from make_unique happens with threads already started and not yet joined,
+  // where ~thread calls std::terminate. Refuse the value before any WORKER is allocated and
+  // before any thread is started instead. Not before anything at all: the caller has by then
+  // already built `cp` and run preprocess(), so the model and the abstract domain exist. They are
+  // one allocation each, they do not depend on `-p`, and they are what makes the error message
+  // land after the parser's own diagnostics rather than in the middle of them.
+  //
+  // The limit is deliberately far above any machine this solver runs on -- the largest cluster
+  // node available has 128 cores -- so that deliberate oversubscription stays available and only
+  // values that cannot have been meant are refused.
+  constexpr size_t max_workers = 1024;
+  if(or_nodes > max_workers) {
+    fprintf(stderr, "%% ERROR: -p %zu exceeds the maximum of %zu search threads.\n",
+            or_nodes, max_workers);
+    exit(EXIT_FAILURE);
+  }
+  return battery::max(size_t{1}, or_nodes);
+}
+
 /** Which child the path for subproblem k takes at this dive level. */
 inline size_t branch_index(size_t k, int remaining_depth) {
   return (k & (size_t{1} << remaining_depth)) >> remaining_depth;
@@ -729,7 +755,7 @@ inline SelectResult select_branching_var(const SharedProblem& P, Worker& W,
  *  SplitStrategy::make_branch (split_strategy.hpp:265-298, dispatched from :429-437).
  *  Pure arithmetic, zero heap allocation -- contrast SplitStrategy, which builds a TFormula
  *  and runs the formula interpreter twice per node. */
-inline void push_decision(Worker& W, int x, ValueOrder vo) {
+inline void push_decision(Worker& W, SharedProgress& G, int x, ValueOrder vo) {
   if(W.depth == static_cast<int>(W.decisions.size())) {
     W.decisions.resize(W.decisions.size() * 2);
   }
@@ -766,18 +792,35 @@ inline void push_decision(Worker& W, int x, ValueOrder vo) {
       break;
     }
     default:
-      // MEDIAN does not apply to the interval domain. Unreachable today -- it only arrives
-      // through an EPS-generated strategy, and cpu3 always skips the EPS strategy (see
-      // SharedProblem::first_strategy) -- but assert(false) alone compiles to nothing under
-      // NDEBUG, which is how release builds run. Without a guard that still fires there,
-      // execution would fall through leaving b.children[] holding whatever this decisions[]
-      // slot held from an earlier, unrelated node, and that stale domain would get embedded
-      // as if it were this split's outcome: a silently wrong answer rather than a crash.
-      // Fail loudly in every build instead.
+      // MEDIAN does not apply to the interval domain, and it IS reachable: `-eps_value_order
+      // median` is an accepted value (search_strategy.hpp:93-95), push_eps_strategy then installs
+      // that value order as strategy 0 (search_strategy.hpp:154-161), and strategy 0 is the one
+      // the dive branches on (SharedProblem::dive_first_strategy). Measured with
+      // `-eps_var_order input_order -eps_value_order median -sub 2`: this case fires. Only the
+      // search BELOW a subproblem root skips strategy 0, so `-sub 0` never reaches it.
+      // assert(false) alone compiles to nothing under NDEBUG, which is how release builds run.
+      // Without a guard that still fires there, execution would fall through leaving
+      // b.children[] holding whatever this decisions[] slot held from an earlier, unrelated
+      // node, and that stale domain would get embedded as if it were this split's outcome: a
+      // silently wrong answer rather than a crash. Fail loudly in every build instead.
+      //
+      // Being reachable is also why this is not a bare printf followed by an exit(). Every other
+      // search thread is still running, so the message goes through the print lock like every
+      // other line a worker prints, and the process ends with abort() rather than exit(): exit()
+      // joins nothing and stops nothing, it runs the atexit handlers and destroys the objects
+      // with static storage duration while those threads are still inside the tree reading `cp`
+      // and their stores, which is a use-after-destroy race laid on top of the error being
+      // reported. abort() skips all of it, at the price of not flushing stdout -- hence the
+      // explicit fflush. One message per worker that reached this case before the first abort()
+      // landed is possible, and is left alone: under the lock they are whole lines.
       assert(false);
-      printf("%% ERROR: push_decision received ValueOrder::MEDIAN, which the interval domain "
-             "does not support.\n");
-      exit(EXIT_FAILURE);
+      {
+        std::lock_guard<std::mutex> printing(G.print_lock);
+        printf("%% ERROR: push_decision received ValueOrder::MEDIAN, which the interval domain "
+               "does not support.\n");
+        fflush(stdout);
+      }
+      abort();
   }
 
   // ropes[k] answers "if child k turns out to be a leaf, what should W.depth become".
@@ -1019,7 +1062,7 @@ inline bool dive_to_subproblem(const SharedProblem& P, Worker& W, SharedProgress
       return false;
     }
 
-    push_decision(W, x, vo);
+    push_decision(W, G, x, vo);
     --W.depth;                 // the dive records no decision
     --remaining_depth;
     const auto& b = W.decisions[W.depth];
@@ -1087,6 +1130,14 @@ inline void solve_subproblem(const SharedProblem& P, Worker& W, SharedProgress& 
     // The four statements below are a local version of the CP::on_node() Turbo 1.3 removed.
     W.stats.nodes++;
     W.stats.depth_max = battery::max(W.stats.depth_max, W.depth);
+    // The node limit is PER WORKER, here and at the three other places it is tested (the dive,
+    // and the two end-of-subproblem tests in eps_driver): `nodes` is the worker's own counter, so
+    // `-cutnodes K` with `-p N` bounds the run at N * K nodes rather than at K, and the reported
+    // `nodes` -- the sum over the workers -- can be up to N times the number asked for. Making it
+    // a single global limit would mean one more shared atomic read-modify-write at every node of
+    // every worker, which is a cost on every run in exchange for a flag whose purpose is to cap
+    // an experiment. The limit is left per-worker deliberately; what must not happen is a reader
+    // assuming it is global.
     bool stop_now = (W.stats.nodes >= cp.config.stop_after_n_nodes);
     if(stop_now) {
       W.stats.exhaustive = false;
@@ -1106,7 +1157,7 @@ inline void solve_subproblem(const SharedProblem& P, Worker& W, SharedProgress& 
       int x = -1;  ValueOrder vo;
       auto r = cpu3::select_branching_var(P, W, x, vo);
       if(r == cpu3::SelectResult::SPLIT) {
-        cpu3::push_decision(W, x, vo);
+        cpu3::push_decision(W, G, x, vo);
         auto& b = W.decisions[W.depth - 1];
         if(cp.config.verbose_solving >= 3) {
           std::lock_guard<std::mutex> printing(G.print_lock);
@@ -1339,11 +1390,25 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
     return;
   }
 
+  // -p N search threads, the same flag that asks the GPU solver for N blocks. SharedProgress has
+  // to be told how many there are: worker i starts on subproblem i, so the counter of unclaimed
+  // subproblems starts just past the last worker. Asking for more workers than there are
+  // subproblems is allowed and costs only the idle slots: the surplus workers are handed a
+  // starting index that is already past the end and leave the driver loop without searching.
+  // Asking for an absurd number of them is refused, and validated_num_workers says why.
+  //
+  // This has to come BEFORE the subproblem derivation below, and the order is a user-visible
+  // property rather than a preference: the derivation multiplies or_nodes by subproblems_factor
+  // (300 by default), so from or_nodes > 2^30 / 300 onwards it is the derivation that runs out of
+  // range first and reports `subproblems_power 31 exceeds the maximum of 30` -- an internal number
+  // the user never typed -- for what is really a `-p` out of range. Validating the flag the user
+  // actually gave, first, is what makes the message name that flag at every value.
+  const size_t num_workers = cpu3::validated_num_workers(cp.config.or_nodes);
   // How many subproblems to carve out, following the GPU's formula
   // (barebones_dive_and_solve.hpp:548-551). It must be derived from or_nodes AS GIVEN: with no
   // flag at all or_nodes is 0, the factor multiplies out to 0 and the result is 2^0 == 1
   // subproblem, which is the plain sequential search. -sub takes precedence and bypasses the
-  // derivation entirely.
+  // derivation entirely. Hence also why the normalization below cannot move up here.
   const int subproblems_power = cpu3::derive_subproblems_power(
     cp.config.subproblems_power, cp.config.or_nodes, cp.config.subproblems_factor);
   // The dive reads the path to subproblem k off the bits of k, so the two numbers below are two
@@ -1357,12 +1422,6 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
   // fixpoint_iterations and num_deductions each print. (or_nodes doubling as a verbosity level
   // is an upstream quirk, not something this file introduces; this only avoids tripping on it.)
   cp.config.or_nodes = battery::max(size_t{1}, cp.config.or_nodes);
-  // -p N search threads, the same flag that asks the GPU solver for N blocks. SharedProgress has
-  // to be told how many there are: worker i starts on subproblem i, so the counter of unclaimed
-  // subproblems starts just past the last worker. Asking for more workers than there are
-  // subproblems is allowed and costs only the idle slots: the surplus workers are handed a
-  // starting index that is already past the end and leave the driver loop without searching.
-  const size_t num_workers = cp.config.or_nodes;
 
   cpu3::SharedProblem P(
     *cp.iprop,
