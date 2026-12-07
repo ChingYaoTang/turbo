@@ -34,6 +34,18 @@ TEST(DeriveSubproblemsPower, RejectsOverflowingPower) {
 TEST(DeriveSubproblemsPower, RejectsOverflowingDerivedPower) {
   EXPECT_DEATH(cpu3::derive_subproblems_power(-1, size_t{1} << 40, 300), "subproblems_power");
 }
+TEST(DeriveSubproblemsPower, PinsTheMaximumPowerOnBothSides) {
+  // The boundary itself, from both sides: 30 is the largest shift count this int may carry and
+  // must be accepted, 31 is undefined behaviour and must be refused. A > where a >= belongs
+  // changes nothing a test of one side alone would notice.
+  EXPECT_EQ(cpu3::derive_subproblems_power(30, 1, 300), 30);
+  EXPECT_DEATH(cpu3::derive_subproblems_power(31, 1, 300), "subproblems_power");
+}
+TEST(ValidatedNumWorkers, PinsTheMaximumOnBothSides) {
+  EXPECT_EQ(cpu3::validated_num_workers(0), size_t{1});       // no -p at all means one worker
+  EXPECT_EQ(cpu3::validated_num_workers(1024), size_t{1024});
+  EXPECT_DEATH(cpu3::validated_num_workers(1025), "exceeds the maximum");
+}
 TEST(BranchIndex, ReadsPathMsbFirst) {
   // k=2 over d=2 is the path "10": first branch right, then left.
   EXPECT_EQ(cpu3::branch_index(2, 1), 1u);

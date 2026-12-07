@@ -163,37 +163,58 @@ TEST(SharedProgress, RaiseNextSubproblemIsMonotone) {
   EXPECT_EQ(G.next_subproblem.load(), raises * num_threads - 1);
 }
 
-// 800 calls from eight threads at once, three of which may increment. The limit must be
-// reported by exactly one of them, and the counter must stop at the limit so that the run
-// reports the same number of solutions as a sequential one.
+// 800 calls from eight threads at once against a limit of 400, so that half of them really do
+// contend inside the compare-and-swap loop instead of taking the early return past a limit that
+// was reached in the first few calls. Three invariants, and the third is the one a lost place
+// breaks: the number of calls GIVEN a place must be exactly the limit, because a place is the
+// caller's licence to report that solution.
 TEST(SharedProgress, CountSolutionReachesTheLimitExactlyOnce) {
-  constexpr size_t limit = 3;
   constexpr size_t calls_per_thread = 100;
+  constexpr size_t limit = num_threads * calls_per_thread / 2;
   cpu3::SharedProgress G(num_threads);
   std::vector<size_t> reached(num_threads, 0);
+  std::vector<size_t> placed(num_threads, 0);
   run_contended([&](size_t t) {
     for(size_t i = 0; i < calls_per_thread; ++i) {
-      if(G.count_solution(limit)) { ++reached[t]; }
+      const size_t place = G.count_solution(limit);
+      if(place != 0) { ++placed[t]; }
+      if(place == limit) { ++reached[t]; }
     }
   });
 
   EXPECT_EQ(total(reached), size_t{1});
   EXPECT_EQ(G.solutions_found.load(), limit);
+  // One place too few means a solution was counted and then dropped -- which is what reporting
+  // the outcome as a bare flag, and re-reading the counter to tell the two `false`s apart, used
+  // to do under contention. One too many means a solution past the limit was reported.
+  EXPECT_EQ(total(placed), limit);
 }
 
-// `-a` sets stop_after_n_solutions to 0, which means "enumerate everything": the cap that
-// keeps the counter at the limit must not apply, or complete enumeration would stop on its
-// first solution.
+// `-a` sets stop_after_n_solutions to 0, which means "enumerate everything": the limit that stops
+// the counter must not apply. What the branch for it prevents is NOT an early stop. Without it,
+// `while(current < limit)` with an unsigned limit of 0 is never entered, so count_solution(0)
+// would return 0 on every call; nothing would ever be told to stop, and `solutions_found` would
+// simply stay frozen at 0 -- while every caller read that 0 as "the limit was reached, this
+// solution is not part of the answer" and DISCARDED the solution. Complete enumeration would
+// become complete rejection.
+// The branch is unreachable from the solver as it stands: record_solution's only call to
+// count_solution sits inside an `if(stop_after_n_solutions != 0)`. It is kept because the
+// function's parameter is config.stop_after_n_solutions, whose own encoding of "-a" is 0, and
+// this test is then the only thing holding that contract in place for the first caller that
+// moves the guard.
 TEST(SharedProgress, CountSolutionWithoutALimitNeverStops) {
   constexpr size_t calls_per_thread = 100;
   cpu3::SharedProgress G(num_threads);
-  std::vector<size_t> reached(num_threads, 0);
+  std::vector<size_t> unplaced(num_threads, 0);
+  std::vector<size_t> placed(num_threads, 0);
   run_contended([&](size_t t) {
     for(size_t i = 0; i < calls_per_thread; ++i) {
-      if(G.count_solution(0)) { ++reached[t]; }
+      const size_t place = G.count_solution(0);
+      if(place == 0) { ++unplaced[t]; } else { ++placed[t]; }
     }
   });
 
-  EXPECT_EQ(total(reached), size_t{0});
+  EXPECT_EQ(total(unplaced), size_t{0});
+  EXPECT_EQ(total(placed), num_threads * calls_per_thread);
   EXPECT_EQ(G.solutions_found.load(), num_threads * calls_per_thread);
 }

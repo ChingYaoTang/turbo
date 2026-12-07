@@ -29,11 +29,33 @@
 // Worker holds everything one search thread mutates,
 // WorkerSlot owns the abstract domains and the allocator instances behind one Worker,
 // so the search loop is shared by every thread without a single write being shared.
+//
+// Known deviations. Each is true today and breaks when the thing named changes.
+// - -a, or -n k with k > 1, at -p > 1 can report one solution more than once, so num_solutions is
+//   an upper bound on the number of DISTINCT solutions; it is exact at -n 1 and at one worker, and
+//   a warning is printed for the combination. A worker raises the shared subproblem counter to its
+//   skip target only after reaching the leaf, so a peer already holding an index in that range
+//   dives to the same leaf -- the index protocol shared with the GPU
+//   (barebones_dive_and_solve.hpp:729-732). Never the other direction: a solution leaf has every
+//   variable singleton, so a skipped range cannot hide a different solution. Exactness needs a
+//   settled watermark distinct from next_subproblem.
+// - `exhaustive`, and therefore the final separator, is in principle order-dependent: close_leaf
+//   clears it on the unbounded-objective and infinite-element paths, and whether a worker ever
+//   enters such a subtree depends on how good the shared bound was when it got there. Soundness is
+//   unaffected -- the optimum is never wrong, only the claim that it was proven. The trigger to
+//   watch for is a test row that has an objective AND a non-exhaustive subtree that pruning
+//   sometimes cuts away.
+// - -cutnodes is a PER-WORKER budget, so -p N may explore up to N times the nodes asked for.
 
 #ifndef TURBO_CPU_SOLVING_HPP
 #define TURBO_CPU_SOLVING_HPP
 
 #include <atomic>
+#include <cinttypes>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -85,13 +107,19 @@ inline int derive_subproblems_power(int explicit_power, size_t or_nodes, size_t 
 inline size_t validated_num_workers(size_t or_nodes) {
   // A worker is not a cheap object: WorkerSlot clones the store and the PIR shell for each one,
   // and every worker but the first is an OS thread. An absurd `-p` is therefore not merely slow,
-  // it fails -- and it fails in the worst place, because the first throw from std::thread's
-  // constructor or from make_unique happens with threads already started and not yet joined,
-  // where ~thread calls std::terminate. Refuse the value before any WORKER is allocated and
-  // before any thread is started instead. Not before anything at all: the caller has by then
-  // already built `cp` and run preprocess(), so the model and the abstract domain exist. They are
-  // one allocation each, they do not depend on `-p`, and they are what makes the error message
-  // land after the parser's own diagnostics rather than in the middle of them.
+  // it fails, so a value that cannot have been meant is turned into a diagnostic naming the flag
+  // instead of a failure deep inside the allocation of the slots. It is refused here, and not
+  // before anything at all, because the caller has by then already built `cp` and run
+  // preprocess(): the model and the abstract domain are one allocation each, they do not depend
+  // on `-p`, and they are what makes this message land after the parser's own diagnostics rather
+  // than in the middle of them.
+  //
+  // What the cap does NOT do is guarantee that a request below it can be served. It bounds the
+  // NUMBER ASKED FOR, not the machine's willingness to supply it: std::thread's constructor
+  // throws std::system_error whenever the OS refuses another thread, which a `ulimit -u` or a
+  // cgroup pids limit can do at any count, and an allocation for a slot can throw too. That is
+  // handled where it happens, by the spawn loop in cpu_solve3, which joins what it already
+  // started before letting the exception out.
   //
   // The limit is deliberately far above any machine this solver runs on -- the largest cluster
   // node available has 128 cores -- so that deliberate oversubscription stays available and only
@@ -266,25 +294,34 @@ struct SharedProgress {
     return next_subproblem.fetch_add(1);
   }
 
-  /** Record one solution, where `limit` is `config.stop_after_n_solutions` and 0 means
-   *  "enumerate everything". The counter stops at `limit` so that a run reports the same
-   *  number of solutions as a sequential one rather than however many threads happened to be
-   *  inside this call.
-   *  \return true if this solution reaches the limit and the search must stop. Exactly one
-   *  call ever returns true; the threads arriving afterwards stop on `stop`, which the caller
-   *  that got the true sets. */
-  bool count_solution(size_t limit) {
+  /** Claim a place for one solution, where `limit` is `config.stop_after_n_solutions` and 0 means
+   *  "enumerate everything" (`-a`). Only `limit` places exist, so the counter stops there and the
+   *  calls that arrive afterwards are told their solution is not part of the answer.
+   *
+   *  What the cap bounds is the number of solutions REPORTED, which is not the number of DISTINCT
+   *  solutions once several workers are searching: the same solution leaf can be reached by more
+   *  than one of them, and each occurrence takes a place of its own. The two coincide at -n 1 and
+   *  at one worker. The file header's known deviations say why and what would fix it.
+   *
+   *  \return the place this solution was given, counting from 1, or 0 when the limit had already
+   *  been reached and this solution is not part of the answer. A caller stops the search when the
+   *  place it got IS the limit, which exactly one call can be, and discards its solution on 0.
+   *  Returning the place rather than a flag is what keeps the two outcomes apart: they were once
+   *  both `false`, and telling them apart needed a second, non-atomic read of the counter that
+   *  could see a peer's increment and make a worker throw away a solution it had already been
+   *  given a place for. With `limit` 0 there is no limit to reach, so every call gets a place and
+   *  0 is never returned. */
+  size_t count_solution(size_t limit) {
     if(limit == 0) {
-      solutions_found.fetch_add(1);
-      return false;
+      return solutions_found.fetch_add(1) + 1;
     }
     size_t current = solutions_found.load();
     while(current < limit) {
       if(solutions_found.compare_exchange_weak(current, current + 1)) {
-        return current + 1 == limit;
+        return current + 1;
       }
     }
-    return false;
+    return 0;
   }
 };
 
@@ -367,24 +404,29 @@ struct Worker {
   // carved out of the same tree. root_snapshot below is the other, lower level -- the root of
   // the subproblem currently being searched. Both have to be propagation fixpoints, for the
   // reason spelled out there.
-  // PLACEHOLDER VALUE at construction, assigned by eps_driver before the first dive.
+  // PLACEHOLDER VALUE at construction, assigned by eps_driver before the first dive and never
+  // again: unlike root_snapshot below, it describes the same node for the whole run.
   IStore::snapshot_type<StoreAlloc> problem_root_snapshot;
   // The type must be snapshot_type<StoreAlloc>: VStore::snapshot(alloc) returns
   // snapshot_type<decltype(alloc)>, and we pass store.get_allocator() (= StoreAlloc),
   // not BasicAlloc.
   //
-  // PLACEHOLDER VALUE at construction: the constructor below takes this snapshot
-  // immediately, before the root node has been propagated, so it captures the unpropagated
-  // domains rather than the real root. The real snapshot is taken in solve_subproblem, at most
-  // once, at the iteration where W.depth == 0, right after that iteration's fixpoint and
-  // before the first branch is pushed. It has to be taken there and
-  // not earlier: every later backtrack restores this snapshot without re-running any
+  // STALE VALUE outside the subproblem currently being searched. The constructor below takes
+  // this snapshot immediately, before the root node has been propagated, so until the first
+  // subproblem it holds the unpropagated domains rather than any real root; from the second
+  // subproblem onwards it holds the PREVIOUS subproblem's root, which is a fixpoint but of the
+  // wrong subtree. The snapshot that belongs to the subproblem under way is taken in
+  // solve_subproblem, at most once per subproblem, at the iteration where W.depth == 0, right
+  // after that iteration's fixpoint and before the first branch is pushed. It has to be taken
+  // there and not earlier: every later backtrack restores this snapshot without re-running any
   // propagator, which is sound only if the snapshot is itself already a propagation
   // fixpoint -- an unpropagated snapshot would let backtracking silently restore a domain
   // some propagator never got the chance to narrow.
-  // Skipped entirely when the subproblem root is already bot after that first fixpoint: the
-  // search loop breaks immediately on that same iteration (depth == 0, is_leaf), so no
-  // backtrack ever runs and this placeholder is never read.
+  // It is not taken at all when the subproblem root is already bot after that first fixpoint,
+  // and then whichever of the two stale values is in here is never read: the search loop breaks
+  // on that same iteration (depth == 0, is_leaf), so no backtrack runs. What makes that safe is
+  // the break, not the content of this field -- a reader must not conclude that the field is
+  // harmless to read.
   IStore::snapshot_type<StoreAlloc> root_snapshot;
   // The cursor values to restore on backtracking, captured together with root_snapshot. They
   // are not the strategy's initial position: a subproblem root is reached by a dive, and its
@@ -509,9 +551,9 @@ struct WorkerSlot {
  *  run, and `-t` would be silently unenforced from there on -- the run hangs instead of failing.
  *
  *  Polling `stop` at every node is equally load-bearing on the other side: SharedProgress::
- *  count_solution answers `false` to a worker that arrives after the `-n` limit was reached, so
- *  without this check such a worker would keep searching and the solutions it then found would be
- *  printed without being counted.
+ *  count_solution gives no place to a worker that arrives after the `-n` limit was reached, so
+ *  every solution such a worker goes on to find is discarded. Without this check it would keep
+ *  searching a tree whose answers can no longer be used.
  *
  *  Nothing here touches `cp.stats`, which is why `must_quit` and `check_timeout`
  *  (common_solving.hpp:79-103) are not reused: both of them write it through CP::prune, and with
@@ -753,8 +795,11 @@ inline SelectResult select_branching_var(const SharedProblem& P, Worker& W,
  *  The four value-order formulas are transcribed to match barebones::push_decision
  *  (barebones_dive_and_solve.hpp:353-392), which is already proven equivalent to
  *  SplitStrategy::make_branch (split_strategy.hpp:265-298, dispatched from :429-437).
- *  Pure arithmetic, zero heap allocation -- contrast SplitStrategy, which builds a TFormula
- *  and runs the formula interpreter twice per node. */
+ *  On the path every node takes this is arithmetic and no heap allocation -- contrast
+ *  SplitStrategy, which builds a TFormula and runs the formula interpreter twice per node. The
+ *  decision stack grows by doubling, so a node at a new maximum depth also reallocates it; and
+ *  `G` is here for the unsupported-value-order path alone, which takes the print lock and ends
+ *  the process. Neither happens on the ordinary path, and neither may be assumed away. */
 inline void push_decision(Worker& W, SharedProgress& G, int x, ValueOrder vo) {
   if(W.depth == static_cast<int>(W.decisions.size())) {
     W.decisions.resize(W.decisions.size() * 2);
@@ -877,21 +922,31 @@ inline bool record_solution(const SharedProblem& P, Worker& W, SharedProgress& G
     // The -n limit counts solutions over the whole run, so the shared counter decides -- and it
     // has to decide BEFORE this solution is reported anywhere. num_solutions is the sum over
     // the workers, so a worker that reports first and asks afterwards makes the total depend on
-    // how many workers happened to be in here, instead of being exactly min(n, solutions).
-    reached_limit = G.count_solution(cp.config.stop_after_n_solutions);
-    if(!reached_limit && G.solutions_found.load() >= cp.config.stop_after_n_solutions) {
+    // how many workers happened to be in here, instead of being exactly min(n, reported).
+    //
+    // The place the counter hands out is the whole answer, and nothing else may be consulted to
+    // interpret it: a second look at `solutions_found` would see the places the peers took in the
+    // meantime and read them as "the limit was already reached", throwing away a solution this
+    // worker has a place for and has yet to report. That is how a -n 3 -p 3 run used to report
+    // fewer solutions than it had counted.
+    const size_t place = G.count_solution(cp.config.stop_after_n_solutions);
+    if(place == 0) {
       // The limit was already reached elsewhere, so this solution is not part of the answer:
       // it is not counted, not printed and not stored. The search stops either way.
       W.stats.exhaustive = false;
       return true;
     }
+    reached_limit = (place == cp.config.stop_after_n_solutions);
   }
   W.store.extract(W.best_store);      // vstore.hpp:373-378 -- copies the whole data array and marks it non-bot
   ++W.stats.solutions;
   if(cp.is_printing_intermediate_sol()) {
-    // Everything under the lock is a read of `cp`: print_solution is const and reaches only
-    // `env`, `solver_output` and `simplifier`, and the separator it ends with is a bare printf
-    // (statistics.hpp:390-392). Only stdout needs protecting.
+    // Only stdout needs protecting here, and the reason is narrower than "this is all reading".
+    // CP::print_solution(const BestStore&) (common_solving.hpp:804-807) is NOT a const member and
+    // it does reach `cp.stats`: besides solver_output.print_solution(env, best_store,
+    // *simplifier) it calls stats.print_mzn_separator(). That one is const and its whole body is
+    // printf("----------\n") (statistics.hpp:390-392), so nothing in `cp` is written -- but a
+    // change to either function can make that false without touching a line here.
     std::lock_guard<std::mutex> printing(G.print_lock);
     cp.print_solution(W.best_store);
   }
@@ -1016,6 +1071,20 @@ inline bool close_leaf(const SharedProblem& P, Worker& W, SharedProgress& G, CPT
  *  solutions rather than merely slowing the search down. Publishing a bound found on the way
  *  down is a different act and does happen, in record_solution.
  *
+ *  The property that ban protects is that THE DIVE IS DETERMINISTIC: every worker, diving to the
+ *  same k, must reach the same node, or the 2^d subproblems are not one partition and the skip
+ *  arithmetic settles indices nobody searched. It holds today for three reasons together, and
+ *  anything that breaks one of them breaks the partition. Every worker starts the dive from an
+ *  identical store -- problem_root_snapshot is a clone of the same cp.store brought to a fixpoint
+ *  by the same activate_all queue. Every branching choice is then a function of that store alone:
+ *  select_branching_var and push_decision read the store, the strategies (read only) and nothing
+ *  shared. And no objective bound is ever applied in between, which is the ban above. The dive's
+ *  propagation reaches the same fixpoint as the search loop's even though the two seed the
+ *  worklist differently -- activate_all on the way in against the decision-driven activate the
+ *  search uses -- because a fixpoint is a fixpoint: re-running every propagator at one narrows
+ *  nothing, it only costs iterations. Which is why the queues differ and the subproblem roots
+ *  do not.
+ *
  *  \param remaining_depth out: how many levels were left undived, so the caller knows how large
  *  a subtree a leaf stands for.
  *  \return false if the subproblem root was not reached, either because a leaf came first --
@@ -1129,6 +1198,11 @@ inline void solve_subproblem(const SharedProblem& P, Worker& W, SharedProgress& 
     // -- III. Analyze the node, then branch --
     // The four statements below are a local version of the CP::on_node() Turbo 1.3 removed.
     W.stats.nodes++;
+    // W.depth is measured from the SUBPROBLEM root, because the dive leaves the stack empty and
+    // the depth at 0. So the reported peakDepth is the deepest subtree below a subproblem root,
+    // which understates the depth of the real search tree by up to `d`: at -sub d it is the true
+    // peak minus the dive. The field is one of the six Layer 1 compares, and -sub 0 is the only
+    // setting at which it means what its name says.
     W.stats.depth_max = battery::max(W.stats.depth_max, W.depth);
     // The node limit is PER WORKER, here and at the three other places it is tested (the dive,
     // and the two end-of-subproblem tests in eps_driver): `nodes` is the worker's own counter, so
@@ -1292,7 +1366,13 @@ inline void eps_driver(const SharedProblem& P, Worker& W, SharedProgress& G, CPT
   //    restores before carving out its subproblem, and it has to be a fixpoint for the reason
   //    given at Worker::root_snapshot. No node is counted here -- the root node is counted
   //    where it always was, by the first level of the dive, or by the search loop when there is
-  //    nothing to dive.
+  //    nothing to dive. `fixpoint_iterations` IS counted, and every worker runs this stage,
+  //    including the surplus ones that find their starting index already past the end and leave
+  //    the loop below without searching anything. So at -p N the reported
+  //    `fixpoint_iterations` -- the sum over the workers -- contains N root propagations rather
+  //    than one. Duplicated deliberately: it is what makes every worker's dive start from an
+  //    identical store, which is the determinism the partition rests on (see
+  //    dive_to_subproblem).
   W.wl.activate_all();
   auto root_timer = W.stats.start_timer_host();
   W.stats.fixpoint_iterations += fixpoint_step(W);
@@ -1334,6 +1414,26 @@ inline void eps_driver(const SharedProblem& P, Worker& W, SharedProgress& G, CPT
       //    them at once. Only the worker holding the leftmost index of that subtree accounts
       //    for them, so that two workers skipping overlapping subtrees cannot count the same
       //    index twice (barebones_dive_and_solve.hpp:735).
+      //
+      //    Why `eps_solved + eps_skipped == num_subproblems` then holds at EVERY worker count,
+      //    which no gate checks above one worker:
+      //    - A raise can never jump an index OUT of the subtree it settled. Let L be the
+      //      leftmost index of that subtree and T its skip target. The raiser's own index k
+      //      satisfies L <= k (k is in the subtree) and k < counter (the counter handed k out,
+      //      and it only moves up), so counter > k >= L and the range the raise passes over,
+      //      [counter, T), lies inside [L, T) -- entirely within the settled subtree. No index
+      //      of any other subtree is ever lost to a raise.
+      //    - Settled subtrees are pairwise disjoint. A dive stops at the SHALLOWEST leaf on its
+      //      path, so a deeper leaf nested inside an already-settled subtree is never reached
+      //      by any dive, and no second subtree can overlap the first.
+      //    - Each settled subtree is accounted exactly once, by its leftmost index, which is
+      //      what owns_skip_accounting selects; and that leftmost index is always handed out,
+      //      because the counter only ever moves to a subtree boundary.
+      //    Together: every index is either solved by the worker that took it or skipped once,
+      //    by the leftmost index of the one subtree that settled it. The equality is therefore
+      //    a property of the index protocol, not of there being a single worker. What it still
+      //    needs is an uninterrupted run -- eps_solved is not incremented for a subproblem cut
+      //    short, which is why the gate asserts it only on rows that ran to the end.
       size_t next_idx = skip_target(W.subproblem_idx, remaining_depth);
       G.raise_next_subproblem(next_idx);
       if(owns_skip_accounting(W.subproblem_idx, remaining_depth)) {
@@ -1431,6 +1531,24 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
     cp.objective.is_satisfaction() ? -1 : cp.minimize_obj_var.vid());
   cpu3::SharedProgress G(num_workers);
 
+  // The solution count a parallel enumeration reports is an upper bound on the number of DISTINCT
+  // solutions, not that number (the file header says why), and num_solutions is printed as a
+  // MiniZinc statistic a user will act on. So the combination says so, every time, on stderr and
+  // not behind -v: a caveat the user has to ask for does not reach the one who did not know to
+  // ask. -n 1 -- the default -- and a single worker are both exact and print nothing.
+  //
+  // Satisfaction problems only, hence the position after P: `obj_vid < 0` is the same test
+  // extract_best_store uses, and it is what keeps the warning TRUE. On an optimization problem
+  // -n and -a change nothing at all -- record_solution's shared counter sits in the satisfaction
+  // branch, so count_solution is never called -- and num_solutions there counts the improving
+  // solutions walked through on the way to the optimum, not distinct answers. Warning about
+  // duplicate reports on such a run would describe an effect the flag does not have.
+  if(P.obj_vid < 0 && cp.config.stop_after_n_solutions != 1 && num_workers > 1) {
+    fprintf(stderr, "%% WARNING: with %zu search threads one solution can be reported by more "
+                    "than one of them, so num_solutions is an upper bound on the number of "
+                    "distinct solutions.\n", num_workers);
+  }
+
   // Every worker's state is allocated here, on the main thread, while there is still only one
   // thread: see WorkerSlot for why that is required and not merely tidy. Held by pointer so that
   // the addresses the threads below capture cannot move, and declared after `cp` so that the
@@ -1445,18 +1563,58 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
 
   std::vector<std::thread> search_threads;
   search_threads.reserve(num_workers - 1);
-  for(size_t i = 1; i < num_workers; ++i) {
-    cpu3::Worker* W = &workers[i]->worker;
-    search_threads.emplace_back([&P, W, &G, &cp, num_subproblems, subproblems_power, start]{
-      cpu3::eps_driver(P, *W, G, cp, num_subproblems, subproblems_power, start);
-    });
+  // One slot per spawned worker, so that a worker's own failure travels back to this thread
+  // instead of ending the process. Sized before the threads start and never resized, which is
+  // what makes the pointer each lambda captures stable; each thread writes only its own slot.
+  std::vector<std::exception_ptr> worker_errors(num_workers - 1);
+
+  // The only try/catch in this file. It is here because the alternative is not a worse error
+  // message, it is no error message: std::thread's constructor throws std::system_error whenever
+  // the OS refuses another thread (EAGAIN under a `ulimit -u` or a cgroup pids limit, which is
+  // exactly what a `-p` sweep on a constrained cluster node walks into), and an exception leaving
+  // this function destroys `search_threads` while the threads already spawned are still
+  // joinable -- and ~thread calls std::terminate on a joinable thread. That bypasses the handler
+  // in src/turbo.cpp:26-32 whose whole purpose is to turn an exception into a diagnostic and a
+  // non-zero exit, leaving SIGABRT and silence. The same applies to anything eps_driver itself can
+  // throw, std::bad_alloc from decisions.resize or store.snapshot included. So: stop the peers,
+  // join every thread that was started, and let the exception out to be reported.
+  try {
+    for(size_t i = 1; i < num_workers; ++i) {
+      cpu3::Worker* W = &workers[i]->worker;
+      std::exception_ptr* error = &worker_errors[i - 1];
+      search_threads.emplace_back(
+        [&P, W, &G, &cp, num_subproblems, subproblems_power, start, error]{
+          // A spawned thread cannot let an exception escape its top-level function -- that is
+          // std::terminate by definition -- so it is parked here and rethrown on the main thread
+          // after the join.
+          try {
+            cpu3::eps_driver(P, *W, G, cp, num_subproblems, subproblems_power, start);
+          }
+          catch(...) {
+            *error = std::current_exception();
+            G.stop.store(true);
+          }
+        });
+    }
+    // The main thread is worker 0 and searches like the rest, rather than supervising them: there
+    // is nothing to supervise, because every worker polls its own clock (see worker_must_stop),
+    // and a thread spent watching is a core not searching.
+    cpu3::eps_driver(P, workers[0]->worker, G, cp, num_subproblems, subproblems_power, start);
   }
-  // The main thread is worker 0 and searches like the rest, rather than supervising them: there
-  // is nothing to supervise, because every worker polls its own clock (see worker_must_stop), and
-  // a thread spent watching is a core not searching.
-  cpu3::eps_driver(P, workers[0]->worker, G, cp, num_subproblems, subproblems_power, start);
+  catch(...) {
+    G.stop.store(true);
+    for(std::thread& search_thread : search_threads) {
+      if(search_thread.joinable()) { search_thread.join(); }
+    }
+    throw;
+  }
   for(std::thread& search_thread : search_threads) {
     search_thread.join();
+  }
+  // A worker that failed searched an unknown part of its subtree, so there is no partial answer
+  // worth printing: report the first failure the way any other exception from here is reported.
+  for(std::exception_ptr& error : worker_errors) {
+    if(error) { std::rethrow_exception(error); }
   }
 
   // Single-threaded again: everything below reads the workers and writes `cp`.
