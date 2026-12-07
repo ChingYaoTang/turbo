@@ -210,10 +210,10 @@ struct Worker {
   value_t best_bound;
   LIStore& best_store;
 
-  // Statistics
-  Statistics<BasicAlloc>& stats;
+  // Statistics (owned by the worker so that several workers can run without sharing counters)
+  Statistics<BasicAlloc> stats;
 
-  Worker(const SharedProblem& P, IStore& store, LIStore& best_store, Statistics<BasicAlloc>& stats)
+  Worker(const SharedProblem& P, IStore& store, LIStore& best_store)
    : store(store)
    , root_snapshot(store.snapshot(store.get_allocator()))
    , root_strategy(P.first_strategy), root_next_var(0)
@@ -223,7 +223,7 @@ struct Worker {
    , wl(P)
    , has_best(false), best_bound(0)
    , best_store(best_store)
-   , stats(stats)
+   , stats()
   {}
 };
 
@@ -502,20 +502,22 @@ inline void push_decision(Worker& W, int x, ValueOrder vo) {
  *    - at a NO_SPLITTABLE rescue, every propagator is entailed, so the whole box is a
  *      solution and lb(obj) is the best value within it (the rescue branch in
  *      cpu_solve3's main loop takes this path) */
-inline bool record_solution(const SharedProblem& P, Worker& W, CPT& cp) {
+inline bool record_solution(const SharedProblem& P, Worker& W, CPT& cp,
+                            const std::chrono::steady_clock::time_point& start) {
   if(P.obj_vid >= 0) {
     value_t v = W.store.project(P.obj_vid).lb().load();
     if(W.has_best && v >= W.best_bound) { return false; }
     W.best_bound = v;
     W.has_best = true;
+    W.stats.timers.update_timer(Timer::LATEST_BEST_OBJ_FOUND, start);
   }
   W.store.extract(W.best_store);      // vstore.hpp:373-378 -- copies the whole data array and marks it non-bot
-  ++cp.stats.solutions;
+  ++W.stats.solutions;
   if(cp.is_printing_intermediate_sol()) { cp.print_solution(W.best_store); }
   // Satisfaction only: an optimization run keeps going until the tree is exhausted.
   if(P.obj_vid < 0 && cp.config.stop_after_n_solutions != 0
-     && cp.stats.solutions >= cp.config.stop_after_n_solutions) {
-    cp.prune();
+     && W.stats.solutions >= cp.config.stop_after_n_solutions) {
+    W.stats.exhaustive = false;
     return true;
   }
   return false;
@@ -646,7 +648,7 @@ inline void solve_subproblem(const SharedProblem& P, Worker& W, CPT& cp,
         // variable list means "all variables". If that ever becomes conditional, this branch
         // prints non-solutions with no error.
         is_leaf = true;
-        stop_now |= cpu3::record_solution(P, W, cp);
+        stop_now |= cpu3::record_solution(P, W, cp, start);
       }
       else {
         // NO_SPLITTABLE: an unbounded variable blocks every remaining strategy.
@@ -678,7 +680,7 @@ inline void solve_subproblem(const SharedProblem& P, Worker& W, CPT& cp,
           // lb() per variable (solver_output.hpp:105, sort.hpp:92), which would otherwise
           // render an unbounded lower bound as the top symbol.
           cpu3::materialize_free_vars(P, W);
-          stop_now |= cpu3::record_solution(P, W, cp);
+          stop_now |= cpu3::record_solution(P, W, cp, start);
         }
         else if(cp.config.verbose_solving >= 1) {
           printf("%% WARNING: infinite element detected during branching, "
@@ -726,6 +728,31 @@ inline void solve_subproblem(const SharedProblem& P, Worker& W, CPT& cp,
   }
 }
 
+/** Fold one worker's statistics into `cp.stats`. Call once per worker.
+ *  Statistics::meet adds every timer, which is right for FIXPOINT and SEARCH (total CPU time
+ *  over all workers) but wrong for OVERALL (it would become N times the wall-clock time) and
+ *  for LATEST_BEST_OBJ_FOUND. A worker never writes OVERALL, so its slot stays 0 and the sum
+ *  is unaffected; LATEST_BEST_OBJ_FOUND is replaced by the earliest time among
+ *  the workers that found a solution (as barebones_dive_and_solve.hpp:1045 does). */
+inline void merge_worker_stats(CPT& cp, Worker& W) {
+  bool had_solution = cp.stats.solutions > 0;
+  int64_t before = cp.stats.timers.time_of(Timer::LATEST_BEST_OBJ_FOUND);
+  int64_t worker = W.stats.timers.time_of(Timer::LATEST_BEST_OBJ_FOUND);
+  cp.stats.meet(W.stats);
+  int64_t best = before;
+  if(W.stats.solutions > 0 && (!had_solution || worker < before)) { best = worker; }
+  cp.stats.timers.time_of(Timer::LATEST_BEST_OBJ_FOUND) = best;
+}
+
+/** Set the statistics that belong to the whole run. Call once, after every worker has been
+ *  merged. */
+inline void finalize_stats(CPT& cp, const std::chrono::steady_clock::time_point& start,
+                           size_t num_workers, size_t num_subproblems) {
+  cp.stats.timers.update_timer(Timer::OVERALL, start);
+  cp.stats.num_blocks = static_cast<int>(num_workers);
+  cp.stats.eps_num_subproblems = num_subproblems;
+}
+
 } // namespace cpu3
 
 void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
@@ -752,7 +779,7 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
     // parallel search, which a sequential solver has no use for.
     cp.config.eps_var_order != "default" ? 1 : 0,
     cp.objective.is_satisfaction() ? -1 : cp.minimize_obj_var.vid());
-  cpu3::Worker W(P, *cp.store, *cp.best, cp.stats);
+  cpu3::Worker W(P, *cp.store, *cp.best);
 
   W.wl.activate_all();
   W.depth = 0;
@@ -762,6 +789,8 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
 
   block_signal_ctrlc();
   cpu3::solve_subproblem(P, W, cp, start);
+  cpu3::merge_worker_stats(cp, W);
+  cpu3::finalize_stats(cp, start, 1, 1);
   cp.print_final_solution();
   cp.print_mzn_statistics();
 }
