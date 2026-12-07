@@ -104,8 +104,8 @@ struct SharedProblem {
 };
 
 /** Per-worker propagation queue. The CSR lives in SharedProblem; this only binds const
- *  references to it. The public interface matches lala-core's WorklistFixpointCPU,
- *  minus the CSR ownership. */
+ *  references to it, so every worker gets an independent queue over one shared
+ *  dependency graph. */
 class WorklistQueue {
   const battery::vector<int>& csr;
   const battery::vector<int>& csr_offset;
@@ -491,7 +491,7 @@ inline void push_decision(Worker& W, int x, ValueOrder vo) {
  *  (stop_after_n_solutions). Replaces the CP::on_solution_node() that Turbo 1.3 removed;
  *  the four steps below mirror what it did, with one difference in order: 1.2 printed and
  *  then incremented `stats.solutions`, whereas this increments and then prints. The output is
- *  identical: CP::print_solution(const BestStore&) (common_solving.hpp:792-795) calls
+ *  identical: CP::print_solution(const BestStore&) (common_solving.hpp:804-805) calls
  *  solver_output.print_solution(env, best_store, *simplifier), which never references `stats`
  *  or `solutions`, and stats.print_mzn_separator() (statistics.hpp:390-392), whose whole body
  *  is printf("----------\n"). Neither can observe the counter, and its only other reader, the
@@ -550,34 +550,9 @@ inline void materialize_free_vars(const SharedProblem& P, Worker& W) {
   }
 }
 
-} // namespace cpu3
-
-void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
-  std::cout << "% Solver: cpu_solve3 \n" << std::endl;
-  auto start = std::chrono::steady_clock::now();
-
-  CP<Itv> cp(config);
-  cp.config.or_nodes = 1;              // single-threaded
-  cp.preprocess();                     // pointers to cp.store / cp.iprop are only valid after this
-  if(cp.iprop->is_bot()) {
-    cp.print_final_solution();
-    cp.print_mzn_statistics();
-    return;
-  }
-
-  cpu3::SharedProblem P(
-    *cp.iprop,
-    cp.store->vars(),
-    cp.strategies,
-    // Skip the EPS strategy. When -eps_var_order is given, push_eps_strategy inserts it at
-    // index 0 with an empty variable list (search_strategy.hpp:153-161), and an empty list
-    // means "every variable" -- so it would impose its own order on the whole tree in place
-    // of the search annotations the model declared. It exists to carve out subproblems for
-    // parallel search, which a sequential solver has no use for.
-    cp.config.eps_var_order != "default" ? 1 : 0,
-    cp.objective.is_satisfaction() ? -1 : cp.minimize_obj_var.vid());
-  cpu3::Worker W(P, *cp.store, *cp.best, cp.stats);
-
+/** Exhaustively search the subtree rooted at the worker's current store. */
+inline void solve_subproblem(const SharedProblem& P, Worker& W, CPT& cp,
+                             const std::chrono::steady_clock::time_point& start) {
   auto run = [&](int c) {
     auto bc  = P.iprop.load_deduce(c);
     int mask = P.iprop.deduce_mask(bc);
@@ -590,13 +565,6 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
   // child; when a leaf is reached (a full assignment, a failed store, or nothing left to
   // branch on), backtrack to the next unexplored sibling by restoring the root snapshot and
   // replaying the decisions still on the path, until the whole tree has been explored.
-  W.wl.activate_all();
-  W.depth = 0;
-  W.current_strategy    = P.first_strategy;
-  W.next_unassigned_var = 0;
-  W.has_best = false;
-
-  block_signal_ctrlc();
   while(true) {
     if(must_quit(cp) || !check_timeout(cp, start)) {
       break;
@@ -756,6 +724,44 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
     }
     W.stats.stop_timer(Timer::SEARCH, t);
   }
+}
+
+} // namespace cpu3
+
+void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
+  std::cout << "% Solver: cpu_solve3 \n" << std::endl;
+  auto start = std::chrono::steady_clock::now();
+
+  CP<Itv> cp(config);
+  cp.config.or_nodes = 1;              // single-threaded
+  cp.preprocess();                     // pointers to cp.store / cp.iprop are only valid after this
+  if(cp.iprop->is_bot()) {
+    cp.print_final_solution();
+    cp.print_mzn_statistics();
+    return;
+  }
+
+  cpu3::SharedProblem P(
+    *cp.iprop,
+    cp.store->vars(),
+    cp.strategies,
+    // Skip the EPS strategy. When -eps_var_order is given, push_eps_strategy inserts it at
+    // index 0 with an empty variable list (search_strategy.hpp:153-161), and an empty list
+    // means "every variable" -- so it would impose its own order on the whole tree in place
+    // of the search annotations the model declared. It exists to carve out subproblems for
+    // parallel search, which a sequential solver has no use for.
+    cp.config.eps_var_order != "default" ? 1 : 0,
+    cp.objective.is_satisfaction() ? -1 : cp.minimize_obj_var.vid());
+  cpu3::Worker W(P, *cp.store, *cp.best, cp.stats);
+
+  W.wl.activate_all();
+  W.depth = 0;
+  W.current_strategy    = P.first_strategy;
+  W.next_unassigned_var = 0;
+  W.has_best = false;
+
+  block_signal_ctrlc();
+  cpu3::solve_subproblem(P, W, cp, start);
   cp.print_final_solution();
   cp.print_mzn_statistics();
 }
