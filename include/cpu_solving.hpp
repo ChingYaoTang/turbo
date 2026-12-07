@@ -1,6 +1,6 @@
 // Copyright 2026 Ching-Yao Tang
 //
-// Sequential CPU solver, selected with -arch cpu3.
+// Multi-threaded CPU solver, selected with -arch cpu3.
 //
 // The depth-first search and the branch-and-bound loop are written directly against VStore and
 // PIR: this file owns the decision stack, the node counting and the backtracking, and drives the
@@ -17,16 +17,27 @@
 // solver performs, which is what makes the two comparable. d == 0 is a decomposition into one
 // subproblem: the plain sequential search.
 //
+// -p N runs N search threads over that decomposition, the same flag that asks the GPU solver for
+// N blocks. The main thread is worker 0 and the other N-1 are std::threads; there are far more
+// subproblems than workers, which is what balances an irregular tree. Workers coordinate through
+// four atomics and a lock on stdout, and nothing else: the search loop itself is unaware of how
+// many of them there are.
+//
 // Solver state is split by write ownership:
 // SharedProblem is built once and then read only,
 // SharedProgress is the little that every search thread writes, behind atomics,
 // Worker holds everything one search thread mutates,
-// so a multi-threaded variant can reuse the search loop with only the entry point rewritten.
+// WorkerSlot owns the abstract domains and the allocator instances behind one Worker,
+// so the search loop is shared by every thread without a single write being shared.
 
 #ifndef TURBO_CPU_SOLVING_HPP
 #define TURBO_CPU_SOLVING_HPP
 
 #include <atomic>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include "common_solving.hpp"
 #include "light_branch.hpp"
@@ -39,6 +50,7 @@ using IStore   = typename CPT::IStore;
 using IProp    = typename CPT::IProp;
 using LIStore  = typename CPT::LIStore;
 using BasicAlloc = typename CPT::basic_allocator_type;
+using PropAlloc  = typename IProp::allocator_type;    // the bytecodes, shared by every worker
 using StoreAlloc = typename IStore::allocator_type;   // store.snapshot() returns snapshot_type<StoreAlloc>
 using value_t  = typename Itv::value_type;
 using LB2      = typename Itv::lb_type::basic_type;   // lower-bound lattice LB: meet = max
@@ -178,6 +190,20 @@ struct SharedProgress {
   std::atomic<bool>    stop;             // the only cooperative termination signal
   std::atomic<size_t>  solutions_found;  // satisfaction problems only: the -n limit is global
 
+  /** stdout is the one resource the search cannot partition, so every line a worker prints --
+   *  intermediate solutions, the branching trace, the warnings, the timeout notice -- goes
+   *  through here. The GPU does the same with `grid_data->print_lock`
+   *  (barebones_dive_and_solve.hpp:656-658).
+   *
+   *  `alignas` is not cosmetic: the four atomics above fit in a single 64-byte cache line, and
+   *  a std::mutex laid out right behind them would land in that same line, so taking the lock
+   *  to print one solution would invalidate the line that `stop` is polled on at every node of
+   *  every other worker. Giving the lock a line of its own keeps that line clean. The atomics
+   *  are deliberately left together: the two polled per node (`stop` and `global_best_bound`)
+   *  are loads, and the two written (`next_subproblem`, `solutions_found`) are written once per
+   *  subproblem and once per solution, not once per node. */
+  alignas(64) std::mutex print_lock;
+
   /** `next_subproblem` starts at `num_workers` because worker `i` begins on subproblem `i`,
    *  as on the GPU (`barebones_dive_and_solve.hpp:157` `subproblem_idx = blockIdx.x` and
    *  `:445` `next_subproblem(num_blocks)`). */
@@ -299,8 +325,9 @@ public:
   }
 };
 
-/** Search state owned by a single thread. A multi-threaded variant gives each thread its
- *  own instance; nothing here is shared. */
+/** Search state owned by a single thread: one instance per thread, and nothing in it is shared
+ *  with another. The domains it points at, and the allocators they were built with, are owned
+ *  by the WorkerSlot below. */
 struct Worker {
   // Domain state
   IStore& store;
@@ -375,6 +402,126 @@ struct Worker {
    , stats()
   {}
 };
+
+/** One worker and everything behind it: the abstract domains it searches, the allocator
+ *  instances those domains were built with, and the Worker holding its decision stack, its
+ *  snapshots and its statistics. One slot per search thread, all of them built on the main
+ *  thread BEFORE any thread starts, which is what keeps every allocation and every reference
+ *  count below out of the parallel phase.
+ *
+ *  The allocator instances are freshly default-constructed per slot, and that is a correctness
+ *  requirement rather than tidiness. CP<Itv> is parameterized by `battery::statistics_allocator`
+ *  (common_solving.hpp:834-838), whose control block keeps its reference count next to its three
+ *  counters in plain `size_t` fields (cuda-battery/include/battery/allocator.hpp:376-425). A
+ *  worker allocates through its store's allocator on every subproblem it takes -- VStore::snapshot
+ *  returns a vector that holds a copy of the allocator, so taking one and dropping it is a
+ *  `counter++` / `counter--` pair -- so one control block shared by N threads is a torn reference
+ *  count, and then a freed control block still in use. Splitting them costs nothing that matters:
+ *  the sharing worth having is the propagator bytecodes, and PIR decides that on the allocator
+ *  TYPE (`std::is_same_v<allocator_type, Alloc2>`, lala-pc/include/lala/pir.hpp:177-187) and not
+ *  on the instance, while the allocators' own statistics are never printed on this path.
+ *
+ *  `deps` is one per slot for the same kind of reason: AbstractDeps caches what it has already
+ *  copied, and guarantees that "A same object is always copied to the same type"
+ *  (lala-core/include/lala/abstract_deps.hpp:31), so a single deps reused across slots would hand
+ *  every worker the SAME store rather than one each. It is built with sharing enabled, which is
+ *  what lets PIR::init_bytecodes hand out the root's bytecodes instead of copying the whole
+ *  program once per worker; the store next to them is cloned either way.
+ *
+ *  Worker 0 gets a clone like everyone else instead of searching `cp`'s own store: the clone is
+ *  value-identical (VStore copies its data array and its bot flag, PIR shares the bytecodes), and
+ *  a uniform set of slots is what lets the final reduction over the workers have no special case.
+ *  `cp.store` and `cp.iprop` are then read only, and `cp.best` is written once, at the end, by
+ *  extract_best_store. */
+struct WorkerSlot {
+  // Declaration order is construction order, and it matters twice: `deps` has to exist before
+  // the domains it clones, and the domains before the Worker that binds references to them.
+  BasicAlloc  basic_alloc;
+  PropAlloc   prop_alloc;
+  StoreAlloc  store_alloc;
+  AbstractDeps<BasicAlloc, PropAlloc, StoreAlloc> deps;
+  abstract_ptr<IStore>  store;
+  abstract_ptr<IProp>   iprop;
+  abstract_ptr<LIStore> best_store;
+  Worker worker;
+
+  /** \param idx the subproblem this worker starts on; worker i starts on subproblem i, which is
+   *  why SharedProgress::next_subproblem starts just past the last worker. */
+  WorkerSlot(const SharedProblem& P, const CPT& cp, size_t idx)
+   : basic_alloc(), prop_alloc(), store_alloc()
+   , deps(true, basic_alloc, prop_alloc, store_alloc)
+   // Both clones go through the SAME deps, and that is what makes the store this slot searches
+   // and the store `iprop` deduces through one object rather than two: PIR's copy constructor
+   // clones its own sub-domain through the deps it is handed, which finds the store already
+   // registered there and hands back that one. The change-driven fixpoint depends on it --
+   // fixpoint_step narrows the store through `iprop` and the search reads it back through
+   // `store` -- and two stores would leave the search reading domains nothing ever narrowed.
+   , store(deps.clone<IStore>(cp.store))
+   , iprop(deps.clone<IProp>(cp.iprop))
+   // `best` is a store of its own upstream and stays one here: a worker keeps the best solution
+   // IT found, and the reduction after the join decides whose is the answer.
+   , best_store(battery::allocate_shared<LIStore, BasicAlloc>(basic_alloc, *cp.best, basic_alloc))
+   , worker(P, *store, *iprop, *best_store)
+  {
+    worker.subproblem_idx = idx;
+  }
+
+  // The slots are held by pointer and never copied: a copy would duplicate the reference counts
+  // of the allocators and leave the Worker's references pointing into the original slot.
+  WorkerSlot(const WorkerSlot&) = delete;
+  WorkerSlot(WorkerSlot&&) = delete;
+};
+
+/** Whether this worker must leave the tree now, because the wall clock has run past `-t`, or a
+ *  signal arrived, or some other worker has already asked everyone to stop. This is the only
+ *  place any of the three loops below decides to stop, and all three call it at every node.
+ *
+ *  Every worker polls its own clock; there is no nominated checker, and there must not be one. A
+ *  worker leaves the driver loop as soon as the shared counter hands it an index past the last
+ *  subproblem, which routinely happens while its peers are still deep inside long ones. A single
+ *  nominated checker would therefore stop evaluating the timeout at an arbitrary point in the
+ *  run, and `-t` would be silently unenforced from there on -- the run hangs instead of failing.
+ *
+ *  Polling `stop` at every node is equally load-bearing on the other side: SharedProgress::
+ *  count_solution answers `false` to a worker that arrives after the `-n` limit was reached, so
+ *  without this check such a worker would keep searching and the solutions it then found would be
+ *  printed without being counted.
+ *
+ *  Nothing here touches `cp.stats`, which is why `must_quit` and `check_timeout`
+ *  (common_solving.hpp:79-103) are not reused: both of them write it through CP::prune, and with
+ *  several workers that is one Statistics object written from every thread at once. A worker
+ *  records the interruption in its OWN `stats.exhaustive` instead, and Statistics::meet ANDs
+ *  those together (statistics.hpp:188) once the workers are folded back in after the join.
+ *  \return true if this worker must stop. */
+inline bool worker_must_stop(Worker& W, SharedProgress& G, const CPT& cp,
+                             const std::chrono::steady_clock::time_point& start) {
+  if(G.stop.load(std::memory_order_relaxed)) {
+    // Every reason that raises `stop` is a reason part of the tree was left unexplored, so a
+    // worker leaving on it has not been exhaustive either.
+    W.stats.exhaustive = false;
+    return true;
+  }
+  bool timed_out = false;
+  if(cp.config.timeout_ms != 0) {
+    const int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - start).count();
+    timed_out = elapsed_ms >= static_cast<int64_t>(cp.config.timeout_ms);
+  }
+  if(!timed_out && !static_cast<bool>(got_signal)) {
+    return false;
+  }
+  W.stats.exhaustive = false;
+  // Raising the flag and learning whether this worker is the one that raised it, in one step, so
+  // that the line a timed-out CPU run has always printed is printed exactly once however many
+  // workers notice the deadline at the same instant. Both gate scripts read that line to tell a
+  // timed-out run from a behavioural difference.
+  const bool already_stopped = G.stop.exchange(true);
+  if(timed_out && !already_stopped && cp.config.verbose_solving) {
+    std::lock_guard<std::mutex> printing(G.print_lock);
+    printf("%% CPU: Timeout reached.\n");
+  }
+  return true;
+}
 
 /** Run the queued constraints, and every constraint a narrowed variable re-triggers, until the
  *  queue is empty or the store is bot. The early exit on bot can leave entries behind, which the
@@ -698,7 +845,13 @@ inline bool record_solution(const SharedProblem& P, Worker& W, SharedProgress& G
   }
   W.store.extract(W.best_store);      // vstore.hpp:373-378 -- copies the whole data array and marks it non-bot
   ++W.stats.solutions;
-  if(cp.is_printing_intermediate_sol()) { cp.print_solution(W.best_store); }
+  if(cp.is_printing_intermediate_sol()) {
+    // Everything under the lock is a read of `cp`: print_solution is const and reaches only
+    // `env`, `solver_output` and `simplifier`, and the separator it ends with is a bare printf
+    // (statistics.hpp:390-392). Only stdout needs protecting.
+    std::lock_guard<std::mutex> printing(G.print_lock);
+    cp.print_solution(W.best_store);
+  }
   if(reached_limit) {
     // This solution is the last one the limit allows, so it is reported and then the whole run
     // ends -- including the subproblems nobody has taken yet.
@@ -781,6 +934,7 @@ inline bool close_leaf(const SharedProblem& P, Worker& W, SharedProgress& G, CPT
     // would then keep re-entering this same unbounded box under a strictly stronger
     // bound, without ever converging. Give up on this subtree instead of rescuing it.
     if(cp.config.verbose_solving >= 1) {
+      std::lock_guard<std::mutex> printing(G.print_lock);
       printf("%% WARNING: objective has no finite lower bound, "
              "search is not exhaustive\n");
     }
@@ -795,6 +949,7 @@ inline bool close_leaf(const SharedProblem& P, Worker& W, SharedProgress& G, CPT
     return record_solution(P, W, G, cp, start);
   }
   else if(cp.config.verbose_solving >= 1) {
+    std::lock_guard<std::mutex> printing(G.print_lock);
     printf("%% WARNING: infinite element detected during branching, "
            "search is not exhaustive\n");
   }
@@ -829,7 +984,10 @@ inline bool dive_to_subproblem(const SharedProblem& P, Worker& W, SharedProgress
                                const std::chrono::steady_clock::time_point& start) {
   remaining_depth = d;
   while(remaining_depth > 0) {
-    if(G.stop.load(std::memory_order_relaxed)) { return false; }
+    // A dive level is a node like any other, so the deadline is evaluated here too and not only
+    // at the two ends of the dive: a decomposition deep enough to matter is thousands of dives
+    // long, and the whole run would otherwise be able to overshoot `-t` by a whole dive.
+    if(worker_must_stop(W, G, cp, start)) { return false; }
 
     auto t = W.stats.start_timer_host();
     W.stats.fixpoint_iterations += fixpoint_step(W);
@@ -881,7 +1039,7 @@ inline void solve_subproblem(const SharedProblem& P, Worker& W, SharedProgress& 
   // branch on), backtrack to the next unexplored sibling by restoring the root snapshot and
   // replaying the decisions still on the path, until the whole tree has been explored.
   while(true) {
-    if(must_quit(cp) || !check_timeout(cp, start)) {
+    if(worker_must_stop(W, G, cp, start)) {
       break;
     }
 
@@ -951,6 +1109,7 @@ inline void solve_subproblem(const SharedProblem& P, Worker& W, SharedProgress& 
         cpu3::push_decision(W, x, vo);
         auto& b = W.decisions[W.depth - 1];
         if(cp.config.verbose_solving >= 3) {
+          std::lock_guard<std::mutex> printing(G.print_lock);
           const Itv& d0 = W.store.project(b.var);
           printf("%% D%d split v%d [%lld..%lld] -> L[%lld..%lld] R[%lld..%lld]\n",
             W.depth - 1, b.var,
@@ -1025,6 +1184,39 @@ inline void merge_worker_stats(CPT& cp, Worker& W) {
   cp.stats.timers.time_of(Timer::LATEST_BEST_OBJ_FOUND) = best;
 }
 
+/** Copy the answer into `cp.best`, which is where print_final_solution prints from and where
+ *  print_mzn_objective reads the objective value (common_solving.hpp:814-826). Every worker kept
+ *  the best solution IT found, so one of them has to be picked, and this is the reduction
+ *  barebones_dive_and_solve.hpp:1041-1065 performs over its blocks:
+ *    - satisfaction: the workers' solutions are interchangeable, so the first one that recorded
+ *      any is the answer.
+ *    - optimization: the smallest bound wins; on a tie the worker that got there first, which
+ *      keeps `best_obj_time` and the solution it refers to describing the same event.
+ *  A worker's `solutions` counter is the test for "has a solution to offer", not `has_best`:
+ *  record_solution writes `best_store` and increments the counter together, while `has_best` is
+ *  the bound and stays false the whole run on a satisfaction problem.
+ *  Call once, after every thread has been joined. */
+inline void extract_best_store(const SharedProblem& P, CPT& cp,
+                               const std::vector<std::unique_ptr<WorkerSlot>>& workers) {
+  const Worker* best = nullptr;
+  for(const std::unique_ptr<WorkerSlot>& slot : workers) {
+    const Worker& W = slot->worker;
+    if(W.stats.solutions == 0) { continue; }
+    if(P.obj_vid < 0) { best = &W; break; }
+    if(best == nullptr
+       || W.best_bound < best->best_bound
+       || (W.best_bound == best->best_bound
+           && W.stats.timers.time_of(Timer::LATEST_BEST_OBJ_FOUND)
+                < best->stats.timers.time_of(Timer::LATEST_BEST_OBJ_FOUND)))
+    {
+      best = &W;
+    }
+  }
+  if(best != nullptr) {
+    best->best_store.extract(*cp.best);
+  }
+}
+
 /** Set the statistics that belong to the whole run. Call once, after every worker has been
  *  merged. */
 inline void finalize_stats(CPT& cp, const std::chrono::steady_clock::time_point& start,
@@ -1058,13 +1250,10 @@ inline void eps_driver(const SharedProblem& P, Worker& W, SharedProgress& G, CPT
   bool at_problem_root = true;
 
   // B. One pass per subproblem this worker gets.
-  while(W.subproblem_idx < num_subproblems && !G.stop.load(std::memory_order_relaxed)) {
-    if(must_quit(cp) || !check_timeout(cp, start)) {
-      W.stats.exhaustive = false;
-      G.stop.store(true);
-      break;
-    }
+  while(W.subproblem_idx < num_subproblems) {
+    if(worker_must_stop(W, G, cp, start)) { break; }
     if(cp.config.verbose_solving >= 2) {
+      std::lock_guard<std::mutex> printing(G.print_lock);
       printf("%% Worker solves subproblem num %" PRIu64 "\n",
              static_cast<uint64_t>(W.subproblem_idx));
     }
@@ -1116,7 +1305,10 @@ inline void eps_driver(const SharedProblem& P, Worker& W, SharedProgress& G, CPT
       }
       solve_subproblem(P, W, G, cp, start);
       // Count the subproblem only if it was searched to the end: an interrupted one has not
-      // been (barebones_dive_and_solve.hpp:864-868).
+      // been (barebones_dive_and_solve.hpp:864-868). Reading `stop` is enough to tell the two
+      // apart because worker_must_stop raises it for EVERY way a search can be interrupted,
+      // the timeout and the signal included -- a search loop that broke out without saying so
+      // would be counted here as a subproblem solved.
       if(W.stats.nodes < cp.config.stop_after_n_nodes
          && !G.stop.load(std::memory_order_relaxed))
       {
@@ -1154,6 +1346,10 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
   // derivation entirely.
   const int subproblems_power = cpu3::derive_subproblems_power(
     cp.config.subproblems_power, cp.config.or_nodes, cp.config.subproblems_factor);
+  // The dive reads the path to subproblem k off the bits of k, so the two numbers below are two
+  // names for one decomposition and eps_driver's skip arithmetic is only correct while
+  // num_subproblems == 1 << subproblems_power. Nothing enforces that inside eps_driver; it is
+  // established here, and this is the only call site.
   const size_t num_subproblems = size_t{1} << subproblems_power;
   // Only now may or_nodes be normalized, and it has to be: print_mzn_statistics passes it on as
   // the VERBOSITY argument of Statistics::print_mzn_statistics (common_solving.hpp:824,
@@ -1161,9 +1357,12 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
   // fixpoint_iterations and num_deductions each print. (or_nodes doubling as a verbosity level
   // is an upstream quirk, not something this file introduces; this only avoids tripping on it.)
   cp.config.or_nodes = battery::max(size_t{1}, cp.config.or_nodes);
-  // One search thread. SharedProgress has to be told how many there are: worker i starts on
-  // subproblem i, so the counter of unclaimed subproblems starts just past the last worker.
-  const size_t num_workers = 1;
+  // -p N search threads, the same flag that asks the GPU solver for N blocks. SharedProgress has
+  // to be told how many there are: worker i starts on subproblem i, so the counter of unclaimed
+  // subproblems starts just past the last worker. Asking for more workers than there are
+  // subproblems is allowed and costs only the idle slots: the surplus workers are handed a
+  // starting index that is already past the end and leave the driver loop without searching.
+  const size_t num_workers = cp.config.or_nodes;
 
   cpu3::SharedProblem P(
     *cp.iprop,
@@ -1172,11 +1371,40 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
     cp.config.eps_var_order != "default",
     cp.objective.is_satisfaction() ? -1 : cp.minimize_obj_var.vid());
   cpu3::SharedProgress G(num_workers);
-  cpu3::Worker W(P, *cp.store, *cp.iprop, *cp.best);
 
-  block_signal_ctrlc();
-  cpu3::eps_driver(P, W, G, cp, num_subproblems, subproblems_power, start);
-  cpu3::merge_worker_stats(cp, W);
+  // Every worker's state is allocated here, on the main thread, while there is still only one
+  // thread: see WorkerSlot for why that is required and not merely tidy. Held by pointer so that
+  // the addresses the threads below capture cannot move, and declared after `cp` so that the
+  // slots -- which share `cp.iprop`'s bytecodes -- are destroyed before their owner.
+  std::vector<std::unique_ptr<cpu3::WorkerSlot>> workers;
+  workers.reserve(num_workers);
+  for(size_t i = 0; i < num_workers; ++i) {
+    workers.push_back(std::make_unique<cpu3::WorkerSlot>(P, cp, i));
+  }
+
+  block_signal_ctrlc();                  // once, on the main thread, before the threads exist
+
+  std::vector<std::thread> search_threads;
+  search_threads.reserve(num_workers - 1);
+  for(size_t i = 1; i < num_workers; ++i) {
+    cpu3::Worker* W = &workers[i]->worker;
+    search_threads.emplace_back([&P, W, &G, &cp, num_subproblems, subproblems_power, start]{
+      cpu3::eps_driver(P, *W, G, cp, num_subproblems, subproblems_power, start);
+    });
+  }
+  // The main thread is worker 0 and searches like the rest, rather than supervising them: there
+  // is nothing to supervise, because every worker polls its own clock (see worker_must_stop), and
+  // a thread spent watching is a core not searching.
+  cpu3::eps_driver(P, workers[0]->worker, G, cp, num_subproblems, subproblems_power, start);
+  for(std::thread& search_thread : search_threads) {
+    search_thread.join();
+  }
+
+  // Single-threaded again: everything below reads the workers and writes `cp`.
+  for(const std::unique_ptr<cpu3::WorkerSlot>& slot : workers) {
+    cpu3::merge_worker_stats(cp, slot->worker);
+  }
+  cpu3::extract_best_store(P, cp, workers);
   cpu3::finalize_stats(cp, start, num_workers, num_subproblems);
   cp.print_final_solution();
   cp.print_mzn_statistics();
