@@ -11,6 +11,12 @@
 // It is also the architecture a CPU-only build can run: the other entry point compiles to a stub
 // that refuses to solve without a CUDA compiler (barebones_dive_and_solve.hpp:1073-1077).
 //
+// The problem is carved into 2^d independent subproblems (-sub d, or derived from the number of
+// workers), each reached by diving d branching decisions down from the root, and a worker claims
+// the next unsolved one from a shared counter. That is the same static decomposition the GPU
+// solver performs, which is what makes the two comparable. d == 0 is a decomposition into one
+// subproblem: the plain sequential search.
+//
 // Solver state is split by write ownership:
 // SharedProblem is built once and then read only,
 // SharedProgress is the little that every search thread writes, behind atomics,
@@ -78,11 +84,6 @@ inline bool owns_skip_accounting(size_t k, int remaining_depth) {
 
 /** Built once, then frozen. A multi-threaded variant keeps one instance shared by all search threads. */
 struct SharedProblem {
-  // Not const: PIR::deduce_mask mutates the store through `sub` (pir.hpp:340 is non-const).
-  // A multi-threaded variant moves this member into Worker: each search thread needs its own
-  // PIR shell pointing at its own store, while the bytecodes stay shared through
-  // battery::root_ptr (see the sharing path of PIR::init_bytecodes in pir.hpp:174-187).
-  IProp& iprop;
   int num_vars;
   int num_constraints;
 
@@ -91,22 +92,33 @@ struct SharedProblem {
   battery::vector<int> csr_offset;     // V + 1 ints; csr_offset[v]..csr_offset[v+1] are v's constraints
 
   const StrategiesType& strategies;
-  int   first_strategy;                // skip the EPS strategy: eps_var_order != "default" ? 1 : 0
+  // Where a cursor starts, which is a different question when diving to a subproblem than when
+  // searching below one. -eps_var_order makes push_eps_strategy insert a strategy at index 0
+  // with an empty variable list (search_strategy.hpp:153-161), and an empty list means "every
+  // variable", so that strategy imposes its own order on the whole tree in place of the search
+  // annotations the model declared. It exists to carve the problem into subproblems: the dive is
+  // the one part of the search that wants it, and everything below a subproblem root is the part
+  // that must skip it.
+  int   dive_first_strategy;           // always 0: the dive branches on the EPS strategy, if any
+  int   solve_first_strategy;          // has_eps_strategy ? 1 : 0
   // = cp.minimize_obj_var.vid(); -1 means a satisfaction problem. The sentinel is the same
   // convention AVar already uses: AVar::vid() returns -1 for an untyped variable
   // (logic/ast.hpp:69-71), which is how a missing objective is encoded upstream. Holding a vid
   // rather than an AVar also matches VStore::project, which takes an `int`.
   int   obj_vid;
 
-  SharedProblem(IProp& iprop, int num_vars, const StrategiesType& strategies,
-                int first_strategy, int obj_vid)
-   : iprop(iprop)
-   , num_vars(num_vars)
+  /** `iprop` is read to build the reverse index and to count the constraints, and deliberately
+   *  not kept: a PIR shell belongs to one search thread, because PIR::deduce_mask mutates that
+   *  thread's store through `sub` (see Worker::iprop). */
+  SharedProblem(const IProp& iprop, int num_vars, const StrategiesType& strategies,
+                bool has_eps_strategy, int obj_vid)
+   : num_vars(num_vars)
    , num_constraints(iprop.num_deductions())
    , csr()
    , csr_offset(num_vars + 1, 0)
    , strategies(strategies)
-   , first_strategy(first_strategy)
+   , dive_first_strategy(0)
+   , solve_first_strategy(has_eps_strategy ? 1 : 0)
    , obj_vid(obj_vid)
   {
     // A constraint x = y op z depends on at most three distinct variables.
@@ -292,28 +304,38 @@ public:
 struct Worker {
   // Domain state
   IStore& store;
+  // Not const: PIR::deduce_mask mutates the store through `sub` (pir.hpp:340 is non-const).
+  // One shell per search thread, each pointing at that thread's own store, while the bytecodes
+  // stay shared through battery::root_ptr (the sharing path of PIR::init_bytecodes,
+  // pir.hpp:174-187).
+  IProp& iprop;
+  // The root of the WHOLE problem, after it has been propagated to a fixpoint: the state a
+  // worker goes back to before diving to its next subproblem, so that every subproblem is
+  // carved out of the same tree. root_snapshot below is the other, lower level -- the root of
+  // the subproblem currently being searched. Both have to be propagation fixpoints, for the
+  // reason spelled out there.
+  // PLACEHOLDER VALUE at construction, assigned by eps_driver before the first dive.
+  IStore::snapshot_type<StoreAlloc> problem_root_snapshot;
   // The type must be snapshot_type<StoreAlloc>: VStore::snapshot(alloc) returns
   // snapshot_type<decltype(alloc)>, and we pass store.get_allocator() (= StoreAlloc),
   // not BasicAlloc.
   //
   // PLACEHOLDER VALUE at construction: the constructor below takes this snapshot
   // immediately, before the root node has been propagated, so it captures the unpropagated
-  // domains rather than the real root. The real snapshot is taken in cpu_solve3's main
-  // search loop, at most once, at the iteration where W.depth == 0, right after that
-  // iteration's fixpoint and before the first branch is pushed. It has to be taken there and
+  // domains rather than the real root. The real snapshot is taken in solve_subproblem, at most
+  // once, at the iteration where W.depth == 0, right after that iteration's fixpoint and
+  // before the first branch is pushed. It has to be taken there and
   // not earlier: every later backtrack restores this snapshot without re-running any
   // propagator, which is sound only if the snapshot is itself already a propagation
   // fixpoint -- an unpropagated snapshot would let backtracking silently restore a domain
   // some propagator never got the chance to narrow.
-  // Skipped entirely when the root store is already bot after that first fixpoint: the main
-  // loop breaks immediately on that same iteration (depth == 0, is_leaf), so no backtrack
-  // ever runs and this placeholder is never read.
+  // Skipped entirely when the subproblem root is already bot after that first fixpoint: the
+  // search loop breaks immediately on that same iteration (depth == 0, is_leaf), so no
+  // backtrack ever runs and this placeholder is never read.
   IStore::snapshot_type<StoreAlloc> root_snapshot;
-  // The cursor values to restore on backtracking. Without subproblem splitting the root is
-  // the whole tree, so these end up equal to their initial values -- the depth-0 capture in
-  // cpu_solve3 assigns them every run, making that assignment dead today. The lines are kept
-  // rather than special-cased because a future subproblem variant starts its root cursor
-  // wherever the subproblem split left off, not at the strategy's initial position.
+  // The cursor values to restore on backtracking, captured together with root_snapshot. They
+  // are not the strategy's initial position: a subproblem root is reached by a dive, and its
+  // cursor is wherever that dive and the EPS-strategy adjustment after it left off.
   int root_strategy;
   int root_next_var;
 
@@ -322,6 +344,9 @@ struct Worker {
   int depth;
   int current_strategy;
   int next_unassigned_var;
+  // The subproblem this worker is on. Worker i starts on subproblem i, which is why
+  // SharedProgress::next_subproblem starts just past the last worker.
+  size_t subproblem_idx;
 
   // Propagation state
   WorklistQueue wl;
@@ -334,19 +359,37 @@ struct Worker {
   // Statistics (owned by the worker so that several workers can run without sharing counters)
   Statistics<BasicAlloc> stats;
 
-  Worker(const SharedProblem& P, IStore& store, LIStore& best_store)
+  Worker(const SharedProblem& P, IStore& store, IProp& iprop, LIStore& best_store)
    : store(store)
+   , iprop(iprop)
+   , problem_root_snapshot(store.snapshot(store.get_allocator()))
    , root_snapshot(store.snapshot(store.get_allocator()))
-   , root_strategy(P.first_strategy), root_next_var(0)
+   , root_strategy(P.solve_first_strategy), root_next_var(0)
    , decisions(64)
    , depth(0)
-   , current_strategy(P.first_strategy), next_unassigned_var(0)
+   , current_strategy(P.dive_first_strategy), next_unassigned_var(0)
+   , subproblem_idx(0)
    , wl(P)
    , has_best(false), best_bound(0)
    , best_store(best_store)
    , stats()
   {}
 };
+
+/** Run the queued constraints, and every constraint a narrowed variable re-triggers, until the
+ *  queue is empty or the store is bot. The early exit on bot can leave entries behind, which the
+ *  caller clears with WorklistQueue::reset before restoring the store.
+ *  \return the number of propagator calls, i.e. this node's share of `fixpoint_iterations`. */
+inline int fixpoint_step(Worker& W) {
+  auto run = [&](int c) {
+    auto bc  = W.iprop.load_deduce(c);
+    int mask = W.iprop.deduce_mask(bc);
+    if(mask & 0b100) { W.wl.activate(bc.x); }
+    if(mask & 0b010) { W.wl.activate(bc.y); }
+    if(mask & 0b001) { W.wl.activate(bc.z); }
+  };
+  return W.wl.fixpoint(run, [&]{ return W.store.is_bot(); });
+}
 
 /** How many variables a strategy covers.
  *  An empty `vars` is the existing convention meaning "this strategy applies to every
@@ -615,30 +658,52 @@ inline void push_decision(Worker& W, int x, ValueOrder vo) {
  *  identical: CP::print_solution(const BestStore&) (common_solving.hpp:804-805) calls
  *  solver_output.print_solution(env, best_store, *simplifier), which never references `stats`
  *  or `solutions`, and stats.print_mzn_separator() (statistics.hpp:390-392), whose whole body
- *  is printf("----------\n"). Neither can observe the counter, and its only other reader, the
- *  early-stop check, comes after both steps in either order.
+ *  is printf("----------\n"). Neither can observe the counter, and the early-stop check does not
+ *  read it either: the -n limit counts solutions across all the workers, so it is the shared
+ *  counter that answers it.
  *
  *  Using lb(obj) is correct for both ways a leaf can turn out to be entirely a solution:
  *    - at ALL_ASSIGNED, obj is a singleton, so lb == ub
  *    - at a NO_SPLITTABLE rescue, every propagator is entailed, so the whole box is a
- *      solution and lb(obj) is the best value within it (the rescue branch in
- *      cpu_solve3's main loop takes this path) */
-inline bool record_solution(const SharedProblem& P, Worker& W, CPT& cp,
+ *      solution and lb(obj) is the best value within it (the rescue branch of close_leaf
+ *      takes this path) */
+inline bool record_solution(const SharedProblem& P, Worker& W, SharedProgress& G, CPT& cp,
                             const std::chrono::steady_clock::time_point& start) {
+  bool reached_limit = false;
   if(P.obj_vid >= 0) {
     value_t v = W.store.project(P.obj_vid).lb().load();
     if(W.has_best && v >= W.best_bound) { return false; }
     W.best_bound = v;
     W.has_best = true;
+    // Publishing the bound is not applying it: it changes no input of a split, so it cannot
+    // change how the problem is carved into subproblems, and without it a bound found here
+    // would prune only this worker's own subtrees.
+    G.publish_bound(v);
     W.stats.timers.update_timer(Timer::LATEST_BEST_OBJ_FOUND, start);
+  }
+  // Satisfaction only: an optimization run keeps going until the tree is exhausted, because
+  // only exhaustion proves the optimum.
+  else if(cp.config.stop_after_n_solutions != 0) {
+    // The -n limit counts solutions over the whole run, so the shared counter decides -- and it
+    // has to decide BEFORE this solution is reported anywhere. num_solutions is the sum over
+    // the workers, so a worker that reports first and asks afterwards makes the total depend on
+    // how many workers happened to be in here, instead of being exactly min(n, solutions).
+    reached_limit = G.count_solution(cp.config.stop_after_n_solutions);
+    if(!reached_limit && G.solutions_found.load() >= cp.config.stop_after_n_solutions) {
+      // The limit was already reached elsewhere, so this solution is not part of the answer:
+      // it is not counted, not printed and not stored. The search stops either way.
+      W.stats.exhaustive = false;
+      return true;
+    }
   }
   W.store.extract(W.best_store);      // vstore.hpp:373-378 -- copies the whole data array and marks it non-bot
   ++W.stats.solutions;
   if(cp.is_printing_intermediate_sol()) { cp.print_solution(W.best_store); }
-  // Satisfaction only: an optimization run keeps going until the tree is exhausted.
-  if(P.obj_vid < 0 && cp.config.stop_after_n_solutions != 0
-     && W.stats.solutions >= cp.config.stop_after_n_solutions) {
+  if(reached_limit) {
+    // This solution is the last one the limit allows, so it is reported and then the whole run
+    // ends -- including the subproblems nobody has taken yet.
     W.stats.exhaustive = false;
+    G.stop.store(true);
     return true;
   }
   return false;
@@ -650,7 +715,7 @@ inline bool record_solution(const SharedProblem& P, Worker& W, CPT& cp,
  *  VStore's O(V) singleton check. Here the O(C) scan runs only on the rescue path. */
 inline bool all_entailed(const SharedProblem& P, const Worker& W) {
   for(int i = 0; i < P.num_constraints; ++i) {
-    if(!P.iprop.ask(i)) { return false; }
+    if(!W.iprop.ask(i)) { return false; }
   }
   return true;
 }
@@ -673,17 +738,144 @@ inline void materialize_free_vars(const SharedProblem& P, Worker& W) {
   }
 }
 
-/** Exhaustively search the subtree rooted at the worker's current store. */
-inline void solve_subproblem(const SharedProblem& P, Worker& W, CPT& cp,
-                             const std::chrono::steady_clock::time_point& start) {
-  auto run = [&](int c) {
-    auto bc  = P.iprop.load_deduce(c);
-    int mask = P.iprop.deduce_mask(bc);
-    if(mask & 0b100) { W.wl.activate(bc.x); }
-    if(mask & 0b010) { W.wl.activate(bc.y); }
-    if(mask & 0b001) { W.wl.activate(bc.z); }
-  };
+/** Close a node that will not be branched on: `r` is what select_branching_var answered, and it
+ *  was not SPLIT. A failed store is not handled here -- the caller recognises that before it
+ *  ever selects a variable.
+ *  The dive and the search loop both go through this function, and they must: a dive that took
+ *  every leaf for a failure would skip the whole range of subproblem indices below a leaf that
+ *  is in fact a solution, and that solution would be gone without a trace.
+ *  \return true if the search must stop early (stop_after_n_solutions). */
+inline bool close_leaf(const SharedProblem& P, Worker& W, SharedProgress& G, CPT& cp,
+                       SelectResult r,
+                       const std::chrono::steady_clock::time_point& start) {
+  if(r == SelectResult::ALL_ASSIGNED) {
+    // Every variable is a singleton: this leaf is a solution.
+    // No entailment check is needed to reach that conclusion, unlike the NO_SPLITTABLE
+    // rescue below (see all_entailed) -- the argument is sound only because
+    // propagators here are in TNF: every constraint is x = y <op> z, so at a
+    // propagation fixpoint where x, y and z are all singletons, a constraint that
+    // disagreed with the values it was given would already have emptied a domain and
+    // driven the store to bot, rather than leaving it looking like a solution. This
+    // shortcut would silently print a non-solution on a backend that is not fully
+    // ternarized, or behind a propagator weaker than "meet the computed value".
+    // It also relies on the LAST search strategy covering every variable: common_solving.hpp
+    // calls push_default_strategy() unconditionally at the end of interpret(), and an empty
+    // variable list means "all variables". If that ever becomes conditional, this branch
+    // prints non-solutions with no error.
+    return record_solution(P, W, G, cp, start);
+  }
+  // NO_SPLITTABLE: an unbounded variable blocks every remaining strategy.
+  // This subtree gets abandoned rather than searched -- at best a single point is
+  // reported in place of a whole box. Neither "all solutions enumerated" nor "optimum
+  // proven" holds any more, so the result must not be reported as exhaustive.
+  // Without this line the final separator claims =====UNSATISFIABLE===== for a
+  // satisfiable instance, or ========== for an unproven optimum.
+  W.stats.exhaustive = false;
+  if(P.obj_vid >= 0 && W.store.project(P.obj_vid).lb().is_top()) {
+    // This is an optimization problem (turbo normalizes maximization into a
+    // minimization objective, so an infinite lower bound is the only case to check)
+    // and the objective itself has no finite lower bound within this box: there is no
+    // best point to single out here. Materializing one anyway would pin the objective
+    // to the only finite side available -- its current upper bound -- and report that
+    // worst-within-the-box value as if it were a solution; the bound-tightening step
+    // would then keep re-entering this same unbounded box under a strictly stronger
+    // bound, without ever converging. Give up on this subtree instead of rescuing it.
+    if(cp.config.verbose_solving >= 1) {
+      printf("%% WARNING: objective has no finite lower bound, "
+             "search is not exhaustive\n");
+    }
+  }
+  else if(all_entailed(P, W)) {
+    // Every propagator holds over the whole remaining box, so any point in it is a
+    // solution. Pin the free variables to one such point so that what gets printed is
+    // a concrete assignment rather than an unbounded interval: the printer emits
+    // lb() per variable (solver_output.hpp:105, sort.hpp:92), which would otherwise
+    // render an unbounded lower bound as the top symbol.
+    materialize_free_vars(P, W);
+    return record_solution(P, W, G, cp, start);
+  }
+  else if(cp.config.verbose_solving >= 1) {
+    printf("%% WARNING: infinite element detected during branching, "
+           "search is not exhaustive\n");
+  }
+  return false;
+}
 
+/** Dive from the problem root down to the root of subproblem `k`: a path of `d` branching
+ *  decisions, read off `k`'s bits most significant first, 0 going left and 1 going right.
+ *
+ *  Each decision is applied to the store and then dropped, so the decision stack stays empty
+ *  and the depth stays 0 the whole way down (barebones_dive_and_solve.hpp:696 does the same with
+ *  `--block_data.depth`). That is what lets the search loop treat a subproblem root as an
+ *  ordinary root: at depth 0 a fresh decision gets `ropes[1] == -1`, which the loop reads as
+ *  "nothing left anywhere", and here it correctly means "nothing left in this subproblem".
+ *  It also means the dive contributes nothing to peakDepth.
+ *
+ *  The objective bound is deliberately never applied while diving
+ *  (barebones_dive_and_solve.hpp:752, "only if not diving"). Applying it would make the two
+ *  children depend on the best value known at that instant, so two workers would cut the tree
+ *  in different places and the subproblems would stop being a partition of it -- which loses
+ *  solutions rather than merely slowing the search down. Publishing a bound found on the way
+ *  down is a different act and does happen, in record_solution.
+ *
+ *  \param remaining_depth out: how many levels were left undived, so the caller knows how large
+ *  a subtree a leaf stands for.
+ *  \return false if the subproblem root was not reached, either because a leaf came first --
+ *  and then every subproblem index below that leaf has been dealt with here -- or because the
+ *  search must stop. The caller tells the two apart with SharedProgress::stop, as the GPU does
+ *  with its own stop flag (barebones_dive_and_solve.hpp:716, :740). */
+inline bool dive_to_subproblem(const SharedProblem& P, Worker& W, SharedProgress& G, CPT& cp,
+                               size_t k, int d, int& remaining_depth,
+                               const std::chrono::steady_clock::time_point& start) {
+  remaining_depth = d;
+  while(remaining_depth > 0) {
+    if(G.stop.load(std::memory_order_relaxed)) { return false; }
+
+    auto t = W.stats.start_timer_host();
+    W.stats.fixpoint_iterations += fixpoint_step(W);
+    t = W.stats.stop_timer(Timer::FIXPOINT, t);
+
+    W.stats.nodes++;
+    bool stop_now = (W.stats.nodes >= cp.config.stop_after_n_nodes);
+    if(stop_now) {
+      W.stats.exhaustive = false;
+    }
+
+    // The same four-way analysis the search loop performs, minus the branching. The node limit
+    // is checked after it, not before, so that a node which is both a solution and the last one
+    // allowed still gets recorded.
+    if(W.store.is_bot()) {
+      W.stats.fails++;
+      if(stop_now) { G.stop.store(true); }
+      return false;
+    }
+    int x = -1;  ValueOrder vo;
+    auto r = select_branching_var(P, W, x, vo);
+    if(r != SelectResult::SPLIT) {
+      stop_now |= close_leaf(P, W, G, cp, r, start);
+      if(stop_now) { G.stop.store(true); }
+      return false;
+    }
+    if(stop_now) {
+      G.stop.store(true);
+      return false;
+    }
+
+    push_decision(W, x, vo);
+    --W.depth;                 // the dive records no decision
+    --remaining_depth;
+    const auto& b = W.decisions[W.depth];
+    if(W.store.embed(b.var, b.children[branch_index(k, remaining_depth)])) {
+      W.wl.activate(b.var);    // decision-driven activate: the branch the path commits to
+    }
+    W.stats.stop_timer(Timer::SEARCH, t);
+  }
+  return true;
+}
+
+/** Exhaustively search the subtree rooted at the worker's current store. */
+inline void solve_subproblem(const SharedProblem& P, Worker& W, SharedProgress& G, CPT& cp,
+                             const std::chrono::steady_clock::time_point& start) {
   // Repeatedly propagate to a fixpoint, pick a branching variable, and descend into a
   // child; when a leaf is reached (a full assignment, a failed store, or nothing left to
   // branch on), backtrack to the next unexplored sibling by restoring the root snapshot and
@@ -694,7 +886,12 @@ inline void solve_subproblem(const SharedProblem& P, Worker& W, CPT& cp,
     }
 
     // -- I. Apply the current best bound --
-    // The embed call doubles as the if-condition: it is itself the act of applying the
+    // Two tightenings, the shared bound first and this worker's own second, as on the GPU
+    // (barebones_dive_and_solve.hpp:758-763). With a single worker the two are the same value:
+    // record_solution publishes every bound it installs locally. With several, a worker that is
+    // still deep inside a subproblem prunes with whatever its peers have proven meanwhile,
+    // while its own bound stays the one that decides which stores are worth keeping.
+    // Each embed call doubles as its if-condition: it is itself the act of applying the
     // bound, and its return value decides whether to activate.
     // On a left branch the bound was already inherited from the parent -> embed returns
     // false -> no activate (skips propagation that would find nothing new).
@@ -703,16 +900,29 @@ inline void solve_subproblem(const SharedProblem& P, Worker& W, CPT& cp,
     // This replaces SearchTree::deduce_root's approach of folding the bound into the root
     // and re-taking an unpropagated snapshot of it -- and is why root_snapshot here is
     // always a fixpoint.
-    if(P.obj_vid >= 0 && W.has_best) {
-      if(W.store.embed(P.obj_vid,
-           Itv(Itv::lb_type::top(), Itv::ub_type(W.best_bound - cpu3::value_t{1})))) {
+    if(P.obj_vid >= 0) {
+      bool tightened = false;
+      value_t shared_bound = G.global_best_bound.load();
+      if(shared_bound != SharedProgress::no_bound) {
+        if(W.store.embed(P.obj_vid,
+             Itv(Itv::lb_type::top(), Itv::ub_type(shared_bound - cpu3::value_t{1})))) {
+          tightened = true;
+        }
+      }
+      if(W.has_best) {
+        if(W.store.embed(P.obj_vid,
+             Itv(Itv::lb_type::top(), Itv::ub_type(W.best_bound - cpu3::value_t{1})))) {
+          tightened = true;
+        }
+      }
+      if(tightened) {
         W.wl.activate(P.obj_vid);   // bound-driven activate: re-propagate the strengthened objective
       }
     }
 
     // -- II. Propagate to a fixpoint --
     auto t = W.stats.start_timer_host();
-    W.stats.fixpoint_iterations += W.wl.fixpoint(run, [&]{ return W.store.is_bot(); });
+    W.stats.fixpoint_iterations += fixpoint_step(W);
     t = W.stats.stop_timer(Timer::FIXPOINT, t);
 
     // -- III. Analyze the node, then branch --
@@ -748,65 +958,15 @@ inline void solve_subproblem(const SharedProblem& P, Worker& W, CPT& cp,
             (long long)b.children[0].lb().load(), (long long)b.children[0].ub().load(),
             (long long)b.children[1].lb().load(), (long long)b.children[1].ub().load());
         }
-        // decision-driven activate; run() above is the propagation-driven one
+        // decision-driven activate; fixpoint_step's own is the propagation-driven one
         if(W.store.embed(b.var, b.next())) {
           W.wl.activate(b.var);
         }
         is_leaf = false;
       }
-      else if(r == cpu3::SelectResult::ALL_ASSIGNED) {
-        // Every variable is a singleton: this leaf is a solution.
-        // No entailment check is needed to reach that conclusion, unlike the NO_SPLITTABLE
-        // rescue below (see all_entailed) -- the argument is sound only because
-        // propagators here are in TNF: every constraint is x = y <op> z, so at a
-        // propagation fixpoint where x, y and z are all singletons, a constraint that
-        // disagreed with the values it was given would already have emptied a domain and
-        // driven the store to bot, rather than leaving it looking like a solution. This
-        // shortcut would silently print a non-solution on a backend that is not fully
-        // ternarized, or behind a propagator weaker than "meet the computed value".
-        // It also relies on the LAST search strategy covering every variable: common_solving.hpp
-        // calls push_default_strategy() unconditionally at the end of interpret(), and an empty
-        // variable list means "all variables". If that ever becomes conditional, this branch
-        // prints non-solutions with no error.
-        is_leaf = true;
-        stop_now |= cpu3::record_solution(P, W, cp, start);
-      }
       else {
-        // NO_SPLITTABLE: an unbounded variable blocks every remaining strategy.
         is_leaf = true;
-        // This subtree gets abandoned rather than searched -- at best a single point is
-        // reported in place of a whole box. Neither "all solutions enumerated" nor "optimum
-        // proven" holds any more, so the result must not be reported as exhaustive.
-        // Without this line the final separator claims =====UNSATISFIABLE===== for a
-        // satisfiable instance, or ========== for an unproven optimum.
-        W.stats.exhaustive = false;
-        if(P.obj_vid >= 0 && W.store.project(P.obj_vid).lb().is_top()) {
-          // This is an optimization problem (turbo normalizes maximization into a
-          // minimization objective, so an infinite lower bound is the only case to check)
-          // and the objective itself has no finite lower bound within this box: there is no
-          // best point to single out here. Materializing one anyway would pin the objective
-          // to the only finite side available -- its current upper bound -- and report that
-          // worst-within-the-box value as if it were a solution; the bound-tightening step
-          // would then keep re-entering this same unbounded box under a strictly stronger
-          // bound, without ever converging. Give up on this subtree instead of rescuing it.
-          if(cp.config.verbose_solving >= 1) {
-            printf("%% WARNING: objective has no finite lower bound, "
-                   "search is not exhaustive\n");
-          }
-        }
-        else if(cpu3::all_entailed(P, W)) {
-          // Every propagator holds over the whole remaining box, so any point in it is a
-          // solution. Pin the free variables to one such point so that what gets printed is
-          // a concrete assignment rather than an unbounded interval: the printer emits
-          // lb() per variable (solver_output.hpp:105, sort.hpp:92), which would otherwise
-          // render an unbounded lower bound as the top symbol.
-          cpu3::materialize_free_vars(P, W);
-          stop_now |= cpu3::record_solution(P, W, cp, start);
-        }
-        else if(cp.config.verbose_solving >= 1) {
-          printf("%% WARNING: infinite element detected during branching, "
-                 "search is not exhaustive\n");
-        }
+        stop_now |= cpu3::close_leaf(P, W, G, cp, r, start);
       }
     }
     if(stop_now) { break; }
@@ -874,6 +1034,105 @@ inline void finalize_stats(CPT& cp, const std::chrono::steady_clock::time_point&
   cp.stats.eps_num_subproblems = num_subproblems;
 }
 
+/** Run one worker to completion: dive to the subproblem it owns, search it, take the next one
+ *  the shared counter hands out, until there is none left. The problem is split into
+ *  `num_subproblems == 2^d` subproblems, far more than there are workers, which is how the work
+ *  balances out over an irregular tree. `d == 0` is a split into one subproblem, i.e. the plain
+ *  sequential search: the dive has no level to descend and the loop runs once.
+ *
+ *  The stages are the ones each GPU block runs, in the same order
+ *  (barebones_dive_and_solve.hpp:618-899), and the letters below are that function's. */
+inline void eps_driver(const SharedProblem& P, Worker& W, SharedProgress& G, CPT& cp,
+                       size_t num_subproblems, int d,
+                       const std::chrono::steady_clock::time_point& start) {
+  // A. Propagate the problem root to a fixpoint and keep it: this is the state every dive
+  //    restores before carving out its subproblem, and it has to be a fixpoint for the reason
+  //    given at Worker::root_snapshot. No node is counted here -- the root node is counted
+  //    where it always was, by the first level of the dive, or by the search loop when there is
+  //    nothing to dive.
+  W.wl.activate_all();
+  auto root_timer = W.stats.start_timer_host();
+  W.stats.fixpoint_iterations += fixpoint_step(W);
+  W.stats.stop_timer(Timer::FIXPOINT, root_timer);
+  W.problem_root_snapshot = W.store.snapshot(W.store.get_allocator());
+  bool at_problem_root = true;
+
+  // B. One pass per subproblem this worker gets.
+  while(W.subproblem_idx < num_subproblems && !G.stop.load(std::memory_order_relaxed)) {
+    if(must_quit(cp) || !check_timeout(cp, start)) {
+      W.stats.exhaustive = false;
+      G.stop.store(true);
+      break;
+    }
+    if(cp.config.verbose_solving >= 2) {
+      printf("%% Worker solves subproblem num %" PRIu64 "\n",
+             static_cast<uint64_t>(W.subproblem_idx));
+    }
+
+    // C. Back to the problem root, which is where the dive reads the path from. Restoring is
+    //    skipped on the first pass only because the store is already there: section A left it
+    //    at the root and drained the queue.
+    if(!at_problem_root) {
+      W.wl.reset();                       // an is_bot early exit can leave stale entries behind
+      W.store.restore(W.problem_root_snapshot);
+      W.wl.activate_all();
+    }
+    at_problem_root = false;
+    W.current_strategy    = P.dive_first_strategy;
+    W.next_unassigned_var = 0;
+    W.depth               = 0;            // the dive leaves the decision stack empty
+
+    // D. Dive to the root of this subproblem.
+    int remaining_depth = d;
+    bool reached = dive_to_subproblem(P, W, G, cp, W.subproblem_idx, d, remaining_depth, start);
+    if(G.stop.load(std::memory_order_relaxed)) { break; }
+
+    if(!reached) {
+      // E. Skip the subproblems that are no longer reachable. A leaf `remaining_depth` levels
+      //    above the subproblem root settles the whole subtree below it, and therefore every
+      //    subproblem index that shares the path taken so far: the counter jumps past all of
+      //    them at once. Only the worker holding the leftmost index of that subtree accounts
+      //    for them, so that two workers skipping overlapping subtrees cannot count the same
+      //    index twice (barebones_dive_and_solve.hpp:735).
+      size_t next_idx = skip_target(W.subproblem_idx, remaining_depth);
+      G.raise_next_subproblem(next_idx);
+      if(owns_skip_accounting(W.subproblem_idx, remaining_depth)) {
+        W.stats.eps_skipped_subproblems += next_idx - W.subproblem_idx;
+      }
+    }
+    else {
+      // F. Search this subproblem, which the search loop does not need to know is only a part
+      //    of the tree: its store is at depth 0 with an empty decision stack, so `ropes[1] ==
+      //    -1` ends the subproblem exactly as it would end a whole problem.
+      // The dive was the one consumer of the EPS strategy, so the search below starts past it.
+      // Transcribed from barebones_dive_and_solve.hpp:745-748, the reset of
+      // next_unassigned_var included: index i means a different variable in a different
+      // strategy (var_at is vars[i].vid() when vars is non-empty and the variable number
+      // itself when it is empty), so clamping the strategy up to 1 while keeping an index into
+      // strategy 0 would silently skip the variables before it in strategy 1.
+      if(P.solve_first_strategy > 0) {      // i.e. there is an EPS strategy at index 0
+        W.current_strategy    = battery::max(1, W.current_strategy);
+        W.next_unassigned_var = 0;
+      }
+      solve_subproblem(P, W, G, cp, start);
+      // Count the subproblem only if it was searched to the end: an interrupted one has not
+      // been (barebones_dive_and_solve.hpp:864-868).
+      if(W.stats.nodes < cp.config.stop_after_n_nodes
+         && !G.stop.load(std::memory_order_relaxed))
+      {
+        W.stats.eps_solved_subproblems += 1;
+      }
+    }
+
+    // G. Move to the next subproblem. The post-increment is atomic, so no two workers can be
+    //    handed the same index.
+    W.subproblem_idx = G.take_next_subproblem();
+  }
+  if(W.stats.nodes < cp.config.stop_after_n_nodes && !G.stop.load(std::memory_order_relaxed)) {
+    W.stats.num_blocks_done = 1;
+  }
+}
+
 } // namespace cpu3
 
 void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
@@ -881,7 +1140,6 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
   auto start = std::chrono::steady_clock::now();
 
   CP<Itv> cp(config);
-  cp.config.or_nodes = 1;              // single-threaded
   cp.preprocess();                     // pointers to cp.store / cp.iprop are only valid after this
   if(cp.iprop->is_bot()) {
     cp.print_final_solution();
@@ -889,29 +1147,37 @@ void cpu_solve3(const Configuration<battery::standard_allocator>& config) {
     return;
   }
 
+  // How many subproblems to carve out, following the GPU's formula
+  // (barebones_dive_and_solve.hpp:548-551). It must be derived from or_nodes AS GIVEN: with no
+  // flag at all or_nodes is 0, the factor multiplies out to 0 and the result is 2^0 == 1
+  // subproblem, which is the plain sequential search. -sub takes precedence and bypasses the
+  // derivation entirely.
+  const int subproblems_power = cpu3::derive_subproblems_power(
+    cp.config.subproblems_power, cp.config.or_nodes, cp.config.subproblems_factor);
+  const size_t num_subproblems = size_t{1} << subproblems_power;
+  // Only now may or_nodes be normalized, and it has to be: print_mzn_statistics passes it on as
+  // the VERBOSITY argument of Statistics::print_mzn_statistics (common_solving.hpp:824,
+  // statistics.hpp:338), where 0 drops the human-readable "[0.00M]" line that nodes,
+  // fixpoint_iterations and num_deductions each print. (or_nodes doubling as a verbosity level
+  // is an upstream quirk, not something this file introduces; this only avoids tripping on it.)
+  cp.config.or_nodes = battery::max(size_t{1}, cp.config.or_nodes);
+  // One search thread. SharedProgress has to be told how many there are: worker i starts on
+  // subproblem i, so the counter of unclaimed subproblems starts just past the last worker.
+  const size_t num_workers = 1;
+
   cpu3::SharedProblem P(
     *cp.iprop,
     cp.store->vars(),
     cp.strategies,
-    // Skip the EPS strategy. When -eps_var_order is given, push_eps_strategy inserts it at
-    // index 0 with an empty variable list (search_strategy.hpp:153-161), and an empty list
-    // means "every variable" -- so it would impose its own order on the whole tree in place
-    // of the search annotations the model declared. It exists to carve out subproblems for
-    // parallel search, which a sequential solver has no use for.
-    cp.config.eps_var_order != "default" ? 1 : 0,
+    cp.config.eps_var_order != "default",
     cp.objective.is_satisfaction() ? -1 : cp.minimize_obj_var.vid());
-  cpu3::Worker W(P, *cp.store, *cp.best);
-
-  W.wl.activate_all();
-  W.depth = 0;
-  W.current_strategy    = P.first_strategy;
-  W.next_unassigned_var = 0;
-  W.has_best = false;
+  cpu3::SharedProgress G(num_workers);
+  cpu3::Worker W(P, *cp.store, *cp.iprop, *cp.best);
 
   block_signal_ctrlc();
-  cpu3::solve_subproblem(P, W, cp, start);
+  cpu3::eps_driver(P, W, G, cp, num_subproblems, subproblems_power, start);
   cpu3::merge_worker_stats(cp, W);
-  cpu3::finalize_stats(cp, start, 1, 1);
+  cpu3::finalize_stats(cp, start, num_workers, num_subproblems);
   cp.print_final_solution();
   cp.print_mzn_statistics();
 }
