@@ -64,6 +64,10 @@ if(GPU)
 endif()
 
 add_executable(turbo src/turbo.cpp src/config.cpp)
+
+# cpu3 searches with std::thread; the unit tests of the state those threads share link it too.
+find_package(Threads REQUIRED)
+
 target_include_directories(turbo PRIVATE include)
 target_compile_options(turbo PRIVATE
     "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CUDA_COMPILER_ID:NVIDIA>>:SHELL:--ptxas-options=-v>"
@@ -95,7 +99,7 @@ if(NO_CONCURRENT_MANAGED_MEMORY)
   target_compile_definitions(turbo PRIVATE NO_CONCURRENT_MANAGED_MEMORY)
 endif()
 
-target_link_libraries(turbo PRIVATE lala_parsing lala_pc)
+target_link_libraries(turbo PRIVATE lala_parsing lala_pc Threads::Threads)
 target_link_options(turbo PRIVATE
     $<$<AND:$<BOOL:${WITH_ASAN}>,$<CXX_COMPILER_ID:GNU>>:-fsanitize=address;-static-libasan>
     $<$<AND:$<BOOL:${WITH_ASAN}>,$<CXX_COMPILER_ID:Clang>>:-fsanitize=address>
@@ -133,7 +137,7 @@ if(TURBO_BUILD_TESTS)
     cmake_path(GET file STEM test_name)
     add_executable(${test_name} ${file})
     target_include_directories(${test_name} PRIVATE include tests/include)
-    target_link_libraries(${test_name} lala_parsing lala_pc gtest_main)
+    target_link_libraries(${test_name} lala_parsing lala_pc gtest_main Threads::Threads)
     target_compile_definitions(${test_name} PRIVATE TURBO_ITV_BITS=32)
     gtest_discover_tests(${test_name})
   endforeach()

@@ -13,11 +13,14 @@
 //
 // Solver state is split by write ownership:
 // SharedProblem is built once and then read only,
+// SharedProgress is the little that every search thread writes, behind atomics,
 // Worker holds everything one search thread mutates,
 // so a multi-threaded variant can reuse the search loop with only the entry point rewritten.
 
 #ifndef TURBO_CPU_SOLVING_HPP
 #define TURBO_CPU_SOLVING_HPP
+
+#include <atomic>
 
 #include "common_solving.hpp"
 #include "light_branch.hpp"
@@ -138,6 +141,87 @@ struct SharedProblem {
   // reference, never by value.
   SharedProblem(const SharedProblem&) = delete;
   SharedProblem(SharedProblem&&) = delete;
+};
+
+/** Mutable state shared by every search thread. The bound and the subproblem counter are a
+ *  pruning accelerator and an index allocator, never the source of truth: the answer still
+ *  comes from each worker's own `best_bound` plus the final reduction over the workers.
+ *
+ *  `lala::UB` with `battery::atomic_memory` is deliberately not reused here, even though the
+ *  GPU's grid-wide state is built that way. `atomic_memory` offers only load, store and
+ *  exchange (`cuda-battery/include/battery/memory.hpp:146`), so `UB::meet`
+ *  (`lala-interval/include/lala/ub.hpp:99-105`) is a read-modify-write that is not atomic and
+ *  drops a better bound whenever two threads overlap in it. The GPU can afford that because
+ *  its shared bound is declared to be an approximation
+ *  (`barebones_dive_and_solve.hpp:418-420`); with at most a few dozen CPU threads a
+ *  compare-and-swap loop costs nothing measurable and needs no such argument. */
+struct SharedProgress {
+  /** No bound has been published yet. This is the underlying value of `Itv::ub_type::top()`
+   *  (`ub.hpp:40`: `top() == inf()`), so comparing against it means the same thing as the
+   *  `is_top()` test the GPU applies to its own shared bound. */
+  static constexpr value_t no_bound = Itv::ub_type::top().load();
+
+  std::atomic<value_t> global_best_bound;
+  std::atomic<size_t>  next_subproblem;
+  std::atomic<bool>    stop;             // the only cooperative termination signal
+  std::atomic<size_t>  solutions_found;  // satisfaction problems only: the -n limit is global
+
+  /** `next_subproblem` starts at `num_workers` because worker `i` begins on subproblem `i`,
+   *  as on the GPU (`barebones_dive_and_solve.hpp:157` `subproblem_idx = blockIdx.x` and
+   *  `:445` `next_subproblem(num_blocks)`). */
+  explicit SharedProgress(size_t num_workers)
+   : global_best_bound(no_bound)
+   , next_subproblem(num_workers)
+   , stop(false)
+   , solutions_found(0)
+  {}
+
+  /** Tighten the shared bound. \return true if this call improved it. */
+  bool publish_bound(value_t v) {
+    value_t current = global_best_bound.load();
+    // A failed compare_exchange_weak refreshes `current` with what is actually stored, so the
+    // loop re-tests whether `v` still improves on the bound another thread installed. The
+    // default sequentially consistent ordering is kept: this runs once per improving
+    // solution, never once per node.
+    while(v < current) {
+      if(global_best_bound.compare_exchange_weak(current, v)) { return true; }
+    }
+    return false;
+  }
+
+  /** Raise the counter to at least `target`. */
+  void raise_next_subproblem(size_t target) {
+    size_t current = next_subproblem.load();
+    while(current < target) {
+      if(next_subproblem.compare_exchange_weak(current, target)) { return; }
+    }
+  }
+
+  /** \return the index to solve, or >= num_subproblems when the queue is drained. */
+  size_t take_next_subproblem() {
+    return next_subproblem.fetch_add(1);
+  }
+
+  /** Record one solution, where `limit` is `config.stop_after_n_solutions` and 0 means
+   *  "enumerate everything". The counter stops at `limit` so that a run reports the same
+   *  number of solutions as a sequential one rather than however many threads happened to be
+   *  inside this call.
+   *  \return true if this solution reaches the limit and the search must stop. Exactly one
+   *  call ever returns true; the threads arriving afterwards stop on `stop`, which the caller
+   *  that got the true sets. */
+  bool count_solution(size_t limit) {
+    if(limit == 0) {
+      solutions_found.fetch_add(1);
+      return false;
+    }
+    size_t current = solutions_found.load();
+    while(current < limit) {
+      if(solutions_found.compare_exchange_weak(current, current + 1)) {
+        return current + 1 == limit;
+      }
+    }
+    return false;
+  }
 };
 
 /** Per-worker propagation queue. The CSR lives in SharedProblem; this only binds const
