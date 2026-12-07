@@ -36,6 +36,43 @@ using LB2      = typename Itv::lb_type::basic_type;   // lower-bound lattice LB:
 using UB2      = typename Itv::ub_type::basic_type;   // upper-bound lattice UB: meet = min
 using StrategiesType = SearchStrategies<BasicAlloc>;
 
+/** The number of dive levels: 2^result subproblems. Derived from the RAW or_nodes
+ *  (0 means 0), so a flagless run yields 0 and reproduces the sequential behaviour. */
+inline int derive_subproblems_power(int explicit_power, size_t or_nodes, size_t factor) {
+  // subproblems_power is an int and is used as a shift count: 1 << 31 and beyond is undefined
+  // behaviour. This validates user input, so it reports on stderr.
+  constexpr int max_power = 30;
+  int p = explicit_power;
+  if(p < 0) {
+    p = 0;
+    const size_t wanted = factor * or_nodes;
+    while((size_t{1} << p) < wanted) {
+      ++p;
+      if(p > max_power) { break; }
+    }
+  }
+  if(p > max_power) {
+    fprintf(stderr, "%% ERROR: subproblems_power %d exceeds the maximum of %d.\n", p, max_power);
+    exit(EXIT_FAILURE);
+  }
+  return p;
+}
+
+/** Which child the path for subproblem k takes at this dive level. */
+inline size_t branch_index(size_t k, int remaining_depth) {
+  return (k & (size_t{1} << remaining_depth)) >> remaining_depth;
+}
+
+/** The first subproblem index outside the subtree k is in. */
+inline size_t skip_target(size_t k, int remaining_depth) {
+  return ((k >> remaining_depth) + 1) << remaining_depth;
+}
+
+/** Whether k is the leftmost subproblem of its subtree (who owns the skip accounting). */
+inline bool owns_skip_accounting(size_t k, int remaining_depth) {
+  return (k & ((size_t{1} << remaining_depth) - 1)) == 0;
+}
+
 /** Built once, then frozen. A multi-threaded variant keeps one instance shared by all search threads. */
 struct SharedProblem {
   // Not const: PIR::deduce_mask mutates the store through `sub` (pir.hpp:340 is non-const).
