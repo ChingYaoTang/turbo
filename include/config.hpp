@@ -34,6 +34,7 @@ struct Configuration {
   bool print_intermediate_solutions; // (only optimization problems).
   size_t stop_after_n_solutions; // 0 for all solutions (satisfaction problems only).
   size_t stop_after_n_nodes; // size_t MAX values for all nodes.
+  size_t max_depth; // The maximum depth of the search tree of each subproblem (barebones only).
   bool free_search;
   bool print_statistics;
   int verbose_solving;
@@ -61,6 +62,7 @@ struct Configuration {
     print_intermediate_solutions(false),
     stop_after_n_solutions(1),
     stop_after_n_nodes(std::numeric_limits<size_t>::max()),
+    max_depth(10000),
     free_search(false),
     verbose_solving(0),
     print_ast(false),
@@ -105,6 +107,7 @@ struct Configuration {
     print_intermediate_solutions(other.print_intermediate_solutions),
     stop_after_n_solutions(other.stop_after_n_solutions),
     stop_after_n_nodes(other.stop_after_n_nodes),
+    max_depth(other.max_depth),
     free_search(other.free_search),
     print_statistics(other.print_statistics),
     verbose_solving(other.verbose_solving),
@@ -134,6 +137,7 @@ struct Configuration {
     print_intermediate_solutions = other.print_intermediate_solutions;
     stop_after_n_solutions = other.stop_after_n_solutions;
     stop_after_n_nodes = other.stop_after_n_nodes;
+    max_depth = other.max_depth;
     free_search = other.free_search;
     verbose_solving = other.verbose_solving;
     print_ast = other.print_ast;
@@ -194,6 +198,7 @@ struct Configuration {
       printf("-hardware \'%s\' ", hardware.data());
     }
     printf("-cutnodes %" PRIu64 " ", stop_after_n_nodes == std::numeric_limits<size_t>::max() ? 0 : stop_after_n_nodes);
+    printf("-maxdepth %" PRIu64 " ", max_depth);
     printf("%s", problem_path.data());
   }
 
@@ -251,6 +256,7 @@ struct Configuration {
       printf("%%%%%%mzn-stat: cuda_architecture=%d\n", __CUDA_ARCH__);
     #endif
     printf("%%%%%%mzn-stat: cutnodes=%" PRIu64 "\n", stop_after_n_nodes == std::numeric_limits<size_t>::max() ? 0 : stop_after_n_nodes);
+    printf("%%%%%%mzn-stat: maxdepth=%" PRIu64 "\n", max_depth);
   }
 
   CUDA InputFormat input_format() const {
